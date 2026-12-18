@@ -44,6 +44,7 @@ def test_danny_market_tick_window_is_applied_to_dhan_ticks():
     for stamp in stamps:
         coordinator.on_tick(Tick("12345",100.0,stamp,generation=1,
                                  received_at=datetime.now(timezone.utc)))
+    coordinator._tick_queue.join()
     assert len(ledger.saved)==2
     assert [row[4] for row in ledger.saved]==stamps[1:3]
 
@@ -118,6 +119,7 @@ def test_opening_candles_fetch_in_parallel_with_rate_limit_and_symbol_isolation(
         time.sleep(0.01)
     stop.set()
     worker.join(2)
+    coordinator._candle_pool.shutdown(wait=True, cancel_futures=True)
 
     assert {security_id for security_id, _stamp in calls} == {str(index) for index in range(1, 11)}
     assert set(saved) == {chr(64 + index) for index in range(1, 11)}
