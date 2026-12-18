@@ -218,6 +218,9 @@ def reconcile_broker_books() -> None:
     day=current_day()
     books=dhan.account_books()
     ledger.save_broker_books(day,books)
+    refresh_positions = getattr(execution_runtime, "refresh_positions", None)
+    if refresh_positions:
+        refresh_positions()
     orders=_book_rows(books.get("orders"))
     positions=_book_rows(books.get("positions"))
     position_by_security={}
@@ -592,6 +595,8 @@ def put_settings(body: SettingsBody):
              "stop_mode": policy.stop_mode, "stop_percent": str(policy.stop_percent),
              "eod_time": policy.eod_time}
     db.update_settings(saved)
+    if execution_runtime:
+        execution_runtime.invalidate_settings_cache()
     return {"saved": True, "settings": saved}
 
 
