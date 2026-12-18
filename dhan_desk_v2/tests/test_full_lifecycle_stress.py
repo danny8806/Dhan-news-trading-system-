@@ -128,6 +128,40 @@ def test_same_symbol_concurrent_cross_has_one_order_and_no_deadlock():
     assert sum(bool(row) and row[0]["status"] == "ACKNOWLEDGED" for row in results) == 1
 
 
+def test_live_order_io_is_async_and_does_not_block_tick_callback():
+    store = ConcurrentStore()
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowBroker(ConcurrentBroker):
+        def market_order(self, **payload):
+            entered.set()
+            release.wait(2)
+            return super().market_order(**payload)
+
+    broker = SlowBroker()
+    runtime = DhanExecutionRuntime(
+        broker=broker, store=store, readiness=lambda: ready(),
+        settings=lambda: DeskSettings(quantity=1),
+        clock=lambda: datetime(2026, 12, 18, 9, 20, tzinfo=IST),
+        async_orders=True,
+    )
+    runtime.load_session(DAY, [{"symbol": "ABC", "direction": "LONG"}],
+                         {"ABC": {"security_id": "1"}},
+                         {"ABC": {"high": "100", "low": "95"}})
+    stamp = datetime(2026, 12, 18, 3, 50, tzinfo=timezone.utc)
+    runtime.on_tick(Tick("1", Decimal("99"), stamp, 1, stamp))
+    started = time.perf_counter()
+    result = runtime.on_tick(Tick("1", Decimal("101"), stamp, 1, stamp))
+    elapsed = time.perf_counter() - started
+    assert result[0]["status"] == "QUEUED"
+    assert elapsed < 0.08
+    assert entered.wait(1)
+    release.set()
+    runtime.stop()
+    assert len(broker.calls) == 1
+
+
 def test_tick_callback_is_not_blocked_by_slow_persistence_and_shutdown_flushes():
     saved = []
     saved_lock = threading.Lock()
