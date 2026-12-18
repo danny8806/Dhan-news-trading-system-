@@ -146,6 +146,7 @@ def test_audit_candle_scheduler_uses_five_batches_and_one_second_retry():
         time.sleep(0.01)
     stop.set()
     worker.join(2)
+    coordinator._candle_pool.shutdown(wait=True, cancel_futures=True)
 
     assert len(ledger.ranges) == 10
     assert len(calls) == 11
