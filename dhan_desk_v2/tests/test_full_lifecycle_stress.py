@@ -162,7 +162,7 @@ def test_live_order_io_is_async_and_does_not_block_tick_callback():
     assert len(broker.calls) == 1
 
 
-def test_tick_callback_is_not_blocked_by_slow_persistence_and_shutdown_flushes():
+def test_tick_callback_does_not_wait_for_tick_persistence():
     saved = []
     saved_lock = threading.Lock()
 
@@ -203,7 +203,7 @@ def test_tick_callback_is_not_blocked_by_slow_persistence_and_shutdown_flushes()
     assert elapsed < 0.08
 
     coordinator.stop()
-    assert len(saved) == 1
+    assert saved == []
 
 
 def test_read_only_dhan_request_retries_once_but_order_transport_does_not():
