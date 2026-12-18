@@ -46,6 +46,11 @@ def setup_service(monkeypatch, tmp_path):
     monkeypatch.setenv("DASHBOARD_SESSION_SECRET","a-test-secret-long-enough-for-session-signing")
     monkeypatch.setenv("DASHBOARD_PUBLIC_ORIGIN","https://desk.example")
     monkeypatch.setenv("DASHBOARD_COOKIE_SECURE","false")
+    # Keep this application-lifecycle test independent from real machine/VPS
+    # credentials that may be present in the developer environment.
+    monkeypatch.setenv("DHAN_CLIENT_ID","")
+    monkeypatch.setenv("DHAN_PIN","")
+    monkeypatch.setenv("DHAN_TOTP_SECRET","")
     universe=tmp_path/"universe.txt"
     universe.write_text("ABC\nXYZ\n",encoding="utf-8")
     monkeypatch.setenv("DHAN_MIS_UNIVERSE_FILE",str(universe))
