@@ -54,8 +54,12 @@ class DhanSessionCoordinator:
         self.feed=feed_factory(api.client_id,api.feed_token,self.on_tick,self._on_feed_state)
         # Keep workers warm across batches. Creating a new executor for every
         # five-symbol batch adds avoidable thread startup latency at 09:16.
-        self._candle_pool=ThreadPoolExecutor(max_workers=5,
-                                             thread_name_prefix="dhan-v2-candle")
+        self._candle_pool=self._new_candle_pool()
+
+    @staticmethod
+    def _new_candle_pool() -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(max_workers=5,
+                                  thread_name_prefix="dhan-v2-candle")
 
     def configure(self, session_date:date, selection:list[dict], mapping:dict[str,dict]) -> None:
         selected = {x["symbol"] for x in selection}
@@ -203,6 +207,7 @@ class DhanSessionCoordinator:
         if self._candle_thread and self._candle_thread.is_alive():
             raise RuntimeError("Opening-candle request did not stop; refusing a new stock selection")
         self._candle_pool.shutdown(wait=True, cancel_futures=True)
+        self._candle_pool=self._new_candle_pool()
         with self._guard:
             self._session_date=None
             self._selection=[]
