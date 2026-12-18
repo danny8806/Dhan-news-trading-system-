@@ -1,0 +1,223 @@
+"""New stress and lifecycle checks for the Dhan Desk hot path.
+
+These tests deliberately exercise concurrency and shutdown boundaries rather
+than repeating the normal happy-path fixtures.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+import requests
+
+from dhan_desk_v2.dhan_api import DhanApi
+from dhan_desk_v2.domain import DeskSettings
+from dhan_desk_v2.market_feed import Tick
+from dhan_desk_v2.runtime import DhanExecutionRuntime
+from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
+
+IST = ZoneInfo("Asia/Kolkata")
+DAY = date(2026, 12, 18)
+
+
+def ready(**overrides):
+    checks = {key: True for key in (
+        "dhan_authenticated", "ledger_healthy", "mapping_fresh",
+        "opening_candle_complete", "market_feed_fresh", "market_window",
+        "live_switch",
+    )}
+    checks.update(overrides)
+    return checks
+
+
+class ConcurrentStore:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.intents = {}
+        self.positions = {}
+
+    def open_positions(self, _day):
+        with self.lock:
+            return list(self.positions.values())
+
+    def reserve_intent(self, record):
+        with self.lock:
+            current = self.intents.get(record["intent_id"])
+            if current is not None and current["status"] != "BLOCKED_BEFORE_SEND":
+                return False
+            self.intents[record["intent_id"]] = dict(record)
+            return True
+
+    def update_intent(self, intent_id, status, detail):
+        with self.lock:
+            self.intents[intent_id].update(status=status, **detail)
+
+    def confirm_position(self, intent_id, position):
+        with self.lock:
+            self.intents[intent_id]["status"] = "FILLED"
+            self.positions[position.symbol] = position
+
+
+class ConcurrentBroker:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.calls = []
+
+    def market_order(self, **payload):
+        with self.lock:
+            self.calls.append(payload)
+            index = len(self.calls)
+        time.sleep(0.002)
+        return {"orderId": f"stress-{index}"}
+
+
+def make_runtime(symbols):
+    store = ConcurrentStore()
+    broker = ConcurrentBroker()
+    runtime = DhanExecutionRuntime(
+        broker=broker,
+        store=store,
+        readiness=lambda: ready(),
+        settings=lambda: DeskSettings(quantity=1),
+        clock=lambda: datetime(2026, 12, 18, 9, 20, tzinfo=IST),
+    )
+    signals = [{"symbol": symbol, "direction": "LONG"} for symbol in symbols]
+    mappings = {symbol: {"security_id": str(index + 1)}
+                for index, symbol in enumerate(symbols)}
+    ranges = {symbol: {"high": "100", "low": "95"} for symbol in symbols}
+    runtime.load_session(DAY, signals, mappings, ranges)
+    return runtime, store, broker, mappings
+
+
+def test_all_symbols_process_concurrently_without_cross_symbol_blocking():
+    symbols = [f"S{index:02d}" for index in range(20)]
+    runtime, _store, broker, mappings = make_runtime(symbols)
+    stamp = datetime(2026, 12, 18, 3, 50, tzinfo=timezone.utc)
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        list(pool.map(lambda row: runtime.on_tick(
+            Tick(row["security_id"], Decimal("99"), stamp, 1, stamp)), mappings.values()))
+        results = list(pool.map(lambda row: runtime.on_tick(
+            Tick(row["security_id"], Decimal("101"), stamp, 1, stamp)), mappings.values()))
+
+    assert sum(len(rows) for rows in results) == 20
+    assert len(broker.calls) == 20
+    assert {row["security_id"] for row in broker.calls} == {str(i) for i in range(1, 21)}
+
+
+def test_same_symbol_concurrent_cross_has_one_order_and_no_deadlock():
+    runtime, _store, broker, _mappings = make_runtime(["ABC"])
+    stamp = datetime(2026, 12, 18, 3, 50, tzinfo=timezone.utc)
+    runtime.on_tick(Tick("1", Decimal("99"), stamp, 1, stamp))
+
+    barrier = threading.Barrier(8)
+
+    def cross():
+        barrier.wait()
+        return runtime.on_tick(Tick("1", Decimal("101"), stamp, 1, stamp))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(cross) for _ in range(8)]
+        results = [future.result(timeout=2) for future in futures]
+
+    assert len(broker.calls) == 1
+    assert sum(bool(row) and row[0]["status"] == "ACKNOWLEDGED" for row in results) == 1
+
+
+def test_tick_callback_is_not_blocked_by_slow_persistence_and_shutdown_flushes():
+    saved = []
+    saved_lock = threading.Lock()
+
+    class SlowLedger:
+        def save_tick(self, *args):
+            time.sleep(0.15)
+            with saved_lock:
+                saved.append(args)
+
+    class Feed:
+        def __init__(self, *args):
+            pass
+
+        def stop(self):
+            pass
+
+        def configure(self, *args):
+            pass
+
+        def clear(self):
+            pass
+
+    class Api:
+        client_id = "client"
+
+        def feed_token(self):
+            return "token"
+
+    coordinator = DhanSessionCoordinator(api=Api(), ledger=SlowLedger(), feed_factory=Feed)
+    coordinator._session_date = DAY
+    coordinator._mapping = {"ABC": {"security_id": "1"}}
+    coordinator._accept_ticks = True
+    stamp = datetime(2026, 12, 18, 3, 50, tzinfo=timezone.utc)
+
+    started = time.perf_counter()
+    coordinator.on_tick(Tick("1", 100, stamp, 1, stamp))
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.08
+
+    coordinator.stop()
+    assert len(saved) == 1
+
+
+def test_read_only_dhan_request_retries_once_but_order_transport_does_not():
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"dhanClientId": "client"}
+
+    class Session:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url))
+            if len(self.calls) == 1:
+                raise requests.ConnectionError("temporary read transport failure")
+            return Response()
+
+        def post(self, *args, **kwargs):
+            return Response()
+
+    session = Session()
+    api = DhanApi("client", "pin", "secret", session=session)
+    api._token = "token"
+    api._expires_at = datetime.now(IST)
+    api._expires_at = api._expires_at.replace(year=api._expires_at.year + 1)
+    assert api.profile()["authenticated"] is True
+    assert len(session.calls) == 2
+
+    class OrderSession(Session):
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url))
+            raise requests.ConnectionError("order transport failure")
+
+    order_session = OrderSession()
+    order_api = DhanApi("client", "pin", "secret", session=order_session)
+    order_api._token = "token"
+    order_api._expires_at = api._expires_at
+    try:
+        order_api.market_order(security_id="1", direction="LONG", quantity=1,
+                               correlation_id="stress-order")
+    except requests.ConnectionError:
+        pass
+    else:
+        raise AssertionError("order transport failure should propagate")
+    assert len(order_session.calls) == 1
+
