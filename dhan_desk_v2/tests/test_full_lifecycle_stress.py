@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import threading
 import time
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
+from pathlib import Path
 
 import requests
 
 from dhan_desk_v2.dhan_api import DhanApi
-from dhan_desk_v2.domain import DeskSettings
+from dhan_desk_v2.domain import DeskSettings, parse_selection_csv
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.runtime import DhanExecutionRuntime
 from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
@@ -91,6 +93,42 @@ def make_runtime(symbols):
     ranges = {symbol: {"high": "100", "low": "95"} for symbol in symbols}
     runtime.load_session(DAY, signals, mappings, ranges)
     return runtime, store, broker, mappings
+
+
+def test_actual_dhan_mis_universe_accepts_a_real_ten_symbol_csv():
+    root = Path(__file__).resolve().parents[2]
+    universe_file = root / "data" / "dhan_mis_symbols.txt"
+    universe = {line.strip().upper() for line in universe_file.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lower().startswith("symbol")}
+    metadata = json.loads((root / "data" / "dhan_mis_universe.json").read_text(encoding="utf-8"))
+    assert metadata["universe"] == "DHAN_5X_MIS_NSE_EQ"
+    assert len(universe) >= 10
+
+    symbols = sorted(universe)[:10]
+    csv_text = "symbol,direction\n" + "\n".join(
+        f"{symbol},{'LONG' if index < 5 else 'SHORT'}"
+        for index, symbol in enumerate(symbols)
+    ) + "\n"
+    selection = parse_selection_csv(csv_text, universe)
+    assert [row["symbol"] for row in selection] == symbols
+    assert [row["direction"] for row in selection].count("LONG") == 5
+    assert [row["direction"] for row in selection].count("SHORT") == 5
+
+    duplicate = csv_text.replace(f"{symbols[1]},LONG", f"{symbols[0]},LONG", 1)
+    try:
+        parse_selection_csv(duplicate, universe)
+    except ValueError as exc:
+        assert "repeats" in str(exc)
+    else:
+        raise AssertionError("duplicate actual MIS symbol was accepted")
+
+    outside = csv_text.replace(symbols[0], "NOT_IN_DHAN_MIS", 1)
+    try:
+        parse_selection_csv(outside, universe)
+    except ValueError as exc:
+        assert "outside the Dhan MIS universe" in str(exc)
+    else:
+        raise AssertionError("symbol outside actual MIS universe was accepted")
 
 
 def test_all_symbols_process_concurrently_without_cross_symbol_blocking():
