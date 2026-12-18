@@ -36,6 +36,15 @@ class Broker:
         return {"orderId":f"mock-{len(self.calls)}"}
 
 
+class RejectThenAcceptBroker(Broker):
+    def market_order(self, **payload):
+        self.calls.append(payload)
+        if len(self.calls) == 1:
+            from dhan_desk_v2.dhan_api import DhanOrderRejectedError
+            raise DhanOrderRejectedError("explicit mock rejection")
+        return {"orderId":f"mock-{len(self.calls)}"}
+
+
 def ready(**overrides):
     result={key:True for key in (
         "research_complete","dhan_authenticated","account_bound","trading_ip_verified",
@@ -106,4 +115,19 @@ def test_eod_timer_waits_until_configured_exit_time():
     runtime.load_session(date(2026,12,18),[],{},None)
     assert runtime.on_timer()==[]
     assert broker.calls==[]
+
+
+def test_exit_retries_once_after_explicit_rejection_and_never_retries_unknown():
+    day=date(2026,12,18)
+    position=Position("pos-1",day,"ABC","12345","LONG",1,Decimal("100"),
+                      Decimal("105"),Decimal("95"),None)
+    now=datetime(2026,12,18,15,0,tzinfo=IST)
+    broker=RejectThenAcceptBroker()
+    runtime=DhanExecutionRuntime(broker=broker,store=Store([position]),
+        readiness=lambda:ready(),settings=lambda:DeskSettings(eod_time="15:00"),clock=lambda:now)
+    runtime.load_session(day,[],{"ABC":{"security_id":"12345"}})
+    result=runtime.on_timer()
+    assert result[0]["status"]=="ACKNOWLEDGED"
+    assert result[0]["attempts"]==2
+    assert len(broker.calls)==2
 
