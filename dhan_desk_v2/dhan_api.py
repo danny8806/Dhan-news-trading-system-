@@ -23,6 +23,10 @@ API_URL = "https://api.dhan.co/v2"
 IST = ZoneInfo("Asia/Kolkata")
 
 
+class DhanOrderRejectedError(RuntimeError):
+    """The broker explicitly rejected an order before accepting it."""
+
+
 def current_totp(secret: str, timestamp: float | None = None) -> str:
     clean = secret.strip().replace(" ", "").upper()
     key = base64.b32decode(clean + "=" * ((8 - len(clean) % 8) % 8))
@@ -133,6 +137,10 @@ class DhanApi:
                 if self._token == token:
                     self._token = ""
             raise RuntimeError("Dhan rejected the authenticated request")
+        if path == "/orders" and 400 <= response.status_code < 500:
+            # This is distinct from a timeout: the broker answered and said
+            # the order was not accepted, so a bounded exit retry is safe.
+            raise DhanOrderRejectedError("Dhan explicitly rejected the order")
         response.raise_for_status()
         result = response.json()
         if isinstance(result, dict) and (result.get("errorCode") or result.get("errorType")):
