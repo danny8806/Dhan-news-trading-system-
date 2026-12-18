@@ -45,6 +45,10 @@ class RejectThenAcceptBroker(Broker):
         return {"orderId":f"mock-{len(self.calls)}"}
 
 
+class EntryRejectThenAcceptBroker(RejectThenAcceptBroker):
+    pass
+
+
 def ready(**overrides):
     result={key:True for key in (
         "research_complete","dhan_authenticated","account_bound","trading_ip_verified",
@@ -69,6 +73,22 @@ def test_fresh_orb_cross_submits_once_through_mock_broker():
     assert len(broker.calls)==1
     assert broker.calls[0]["security_id"]=="12345"
     assert broker.calls[0]["direction"]=="LONG" and broker.calls[0]["quantity"]==2
+
+
+def test_entry_retries_once_after_explicit_rejection():
+    now=[datetime(2026,12,18,9,20,tzinfo=IST)]
+    store=Store()
+    broker=EntryRejectThenAcceptBroker()
+    runtime=DhanExecutionRuntime(broker=broker,store=store,readiness=lambda:ready(),
+        settings=lambda:DeskSettings(quantity=2),clock=lambda:now[0])
+    runtime.load_session(date(2026,12,18),[{"symbol":"ABC","direction":"LONG"}],
+        {"ABC":{"security_id":"12345"}},{"ABC":{"high":"100","low":"95"}})
+    stamp=datetime(2026,12,18,3,50,tzinfo=ZoneInfo("UTC"))
+    runtime.on_tick(Tick("12345",Decimal("99"),stamp,1,stamp))
+    result=runtime.on_tick(Tick("12345",Decimal("100.1"),stamp,1,stamp))
+    assert result[0]["status"]=="ACKNOWLEDGED"
+    assert result[0]["attempts"]==2
+    assert len(broker.calls)==2
 
 
 def test_entry_fails_closed_when_a_required_operational_gate_is_missing():
