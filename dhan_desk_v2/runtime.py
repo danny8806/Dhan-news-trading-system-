@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.domain import DeskSettings, orb_cross, quantity_for, stop_price
 from dhan_desk_v2.market_feed import Tick
+from dhan_desk_v2.dhan_api import DhanOrderRejectedError
 
 IST=ZoneInfo("Asia/Kolkata")
 ENTRY_WINDOW_START=time(9,16)
@@ -22,6 +23,7 @@ REQUIRED_ENTRY_GATES=("dhan_authenticated","ledger_healthy","mapping_fresh",
     "opening_candle_complete","market_feed_fresh","market_window","live_switch")
 REQUIRED_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 REQUIRED_EOD_EXIT_GATES=("dhan_authenticated","ledger_healthy")
+EXIT_MAX_ATTEMPTS=2
 
 
 @dataclass(frozen=True)
@@ -125,19 +127,37 @@ class DhanExecutionRuntime:
         if kind=="ENTRY" and self._closed.is_set():
             self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"reason":"runtime_stopping"})
             return {"status":"BLOCKED","intent_id":intent_id}
-        self.store.update_intent(intent_id,"SUBMITTING",{})
-        try:
-            result=self.broker.market_order(security_id=security_id,direction=direction,
-                quantity=quantity,correlation_id=correlation_id)
-        except Exception:
-            self.store.update_intent(intent_id,"SUBMISSION_UNKNOWN",{"reconcile_required":True})
-            return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id}
-        order_id=str(result.get("orderId") or result.get("order_id") or "") if isinstance(result,dict) else ""
-        if not order_id:
-            self.store.update_intent(intent_id,"SUBMISSION_UNKNOWN",{"reconcile_required":True})
-            return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id}
-        self.store.update_intent(intent_id,"ACKNOWLEDGED",{"broker_order_id":order_id})
-        return {"status":"ACKNOWLEDGED","intent_id":intent_id,"broker_order_id":order_id}
+        attempts=EXIT_MAX_ATTEMPTS if kind=="EXIT" else 1
+        self.store.update_intent(intent_id,"SUBMITTING",{"attempt":1})
+        for attempt in range(1, attempts + 1):
+            try:
+                result=self.broker.market_order(security_id=security_id,direction=direction,
+                    quantity=quantity,correlation_id=correlation_id)
+            except DhanOrderRejectedError:
+                if attempt < attempts:
+                    self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
+                    self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
+                    continue
+                self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"reconcile_required":False})
+                return {"status":"REJECTED","intent_id":intent_id,"attempts":attempt}
+            except Exception:
+                self.store.update_intent(intent_id,"SUBMISSION_UNKNOWN",{"attempt":attempt,"reconcile_required":True})
+                return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id,"attempts":attempt}
+            order_id=str(result.get("orderId") or result.get("order_id") or "") if isinstance(result,dict) else ""
+            status=str(result.get("orderStatus") or result.get("status") or "").upper() if isinstance(result,dict) else ""
+            if not order_id and status in {"REJECTED","FAILED"}:
+                if attempt < attempts:
+                    self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
+                    self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
+                    continue
+                self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"reconcile_required":False})
+                return {"status":"REJECTED","intent_id":intent_id,"attempts":attempt}
+            if not order_id:
+                self.store.update_intent(intent_id,"SUBMISSION_UNKNOWN",{"attempt":attempt,"reconcile_required":True})
+                return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id,"attempts":attempt}
+            self.store.update_intent(intent_id,"ACKNOWLEDGED",{"broker_order_id":order_id,"attempt":attempt})
+            return {"status":"ACKNOWLEDGED","intent_id":intent_id,"broker_order_id":order_id,"attempts":attempt}
+        raise AssertionError("order attempt loop did not return")
 
     def on_tick(self, tick:Tick) -> list[dict]:
         results=[]
