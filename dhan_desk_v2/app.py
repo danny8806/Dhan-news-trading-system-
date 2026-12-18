@@ -96,7 +96,7 @@ def ensure_runtime_components() -> bool:
     if execution_runtime is not None and session_coordinator is not None:
         return True
     execution_runtime = DhanExecutionRuntime(broker=dhan, store=ledger,
-        readiness=runtime_readiness, settings=runtime_settings)
+        readiness=runtime_readiness, settings=runtime_settings, async_orders=True)
     session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
         on_tick_callback=_runtime_tick,
         on_opening_range_callback=_runtime_opening_range)
