@@ -1,0 +1,124 @@
+from datetime import date
+
+from fastapi.testclient import TestClient
+
+import dhan_desk_v2.app as service
+
+
+class MemoryLedgerForTests:
+    def __init__(self):
+        self.enabled=False
+        self.saved_settings={"size_mode":"QUANTITY","quantity":2,"capital_per_stock":"100000",
+          "trigger_mode":"SIGNAL_DIRECTION","stop_mode":"OFF","stop_percent":"1","eod_time":"15:00"}
+        self.sessions={}
+    def initialize(self): pass
+    def read_control(self): return self.enabled
+    def set_control(self, enabled): self.enabled=enabled
+    def settings(self): return dict(self.saved_settings)
+    def update_settings(self, payload): self.saved_settings=dict(payload)
+    def session(self, day):
+        value=self.sessions.setdefault(day,{"session_date":day.isoformat(),"selection":None,"sha256":None,"locked":False,"updated_at":None,"mapping":None})
+        return dict(value)
+    def save_selection(self, day, selection, digest):
+        if self.enabled:
+            raise ValueError("Turn the Dhan live switch OFF before changing the stock list")
+        self.sessions[day]={"session_date":day.isoformat(),"selection":selection,"sha256":digest,"locked":True,"updated_at":None}
+    def save_mapping(self, day, mapping, digest): self.sessions[day].update(mapping=mapping,mapping_sha256=digest)
+    def unlock_selection(self, day):
+        if self.enabled: raise ValueError("Turn the Dhan live switch OFF before changing the stock list")
+        if self.sessions.get(day,{}).get("activity"): raise ValueError("The stock list cannot change after order activity or a position exists")
+        current=self.sessions.setdefault(day,{"session_date":day.isoformat(),"selection":None,"locked":False})
+        changed=bool(current.get("locked"));current["locked"]=False;return changed
+    def reset_selection(self, day):
+        if self.enabled: raise ValueError("Turn the Dhan live switch OFF before changing the stock list")
+        if self.sessions.get(day,{}).get("activity"): raise ValueError("The stock list cannot change after order activity or a position exists")
+        current=self.sessions.setdefault(day,{"session_date":day.isoformat()})
+        changed=bool(current.get("locked") or current.get("selection"))
+        current.update(selection=None,sha256=None,locked=False,mapping=None)
+        return changed
+
+
+def setup_service(monkeypatch, tmp_path):
+    fake=MemoryLedgerForTests()
+    monkeypatch.setattr(service,"PostgresLedger",lambda _:fake)
+    monkeypatch.setenv("LIVE_DATABASE_URL","postgresql://test-only")
+    monkeypatch.setenv("DASHBOARD_PASSWORD","test-dashboard-password")
+    monkeypatch.setenv("DASHBOARD_SESSION_SECRET","a-test-secret-long-enough-for-session-signing")
+    monkeypatch.setenv("DASHBOARD_PUBLIC_ORIGIN","https://desk.example")
+    monkeypatch.setenv("DASHBOARD_COOKIE_SECURE","false")
+    universe=tmp_path/"universe.txt"
+    universe.write_text("ABC\nXYZ\n",encoding="utf-8")
+    monkeypatch.setenv("DHAN_MIS_UNIVERSE_FILE",str(universe))
+    from dhan_desk_v2.instrument_map import Instrument
+    monkeypatch.setattr(service.instrument_master,"resolve",
+        lambda symbols,allowed:{symbol:Instrument(symbol,str(i+1)) for i,symbol in enumerate(sorted(symbols))})
+    monkeypatch.setattr(service.instrument_master,"resolve_partial",
+        lambda symbols,allowed: ({symbol:Instrument(symbol,str(i+1)) for i,symbol in enumerate(sorted(symbols))}, {}))
+    return fake
+
+
+def test_login_csv_settings_and_live_switch_fail_closed(monkeypatch,tmp_path):
+    fake=setup_service(monkeypatch,tmp_path)
+    with TestClient(service.app) as client:
+        assert client.get("/health").json()["execution_runtime"]=="NOT_CONFIGURED"
+        unauth=client.get("/api/state")
+        assert unauth.status_code==401
+        bad_origin=client.post("/api/auth/login",json={"password":"test-dashboard-password"})
+        assert bad_origin.status_code==403
+        signed=client.post("/api/auth/login",headers={"Origin":"https://desk.example"},
+                           json={"password":"test-dashboard-password"})
+        assert signed.status_code==200
+        assert client.get("/api/state").status_code==200
+        csv="symbol,direction\nABC,LONG\nXYZ,SHORT\n"
+        locked=client.post("/api/csv/lock",headers={"Origin":"https://desk.example","Content-Type":"text/csv"},content=csv)
+        assert locked.status_code==200 and len(locked.json()["selection"])==2
+        again=client.post("/api/csv/lock",headers={"Origin":"https://desk.example","Content-Type":"text/csv"},content=csv)
+        assert again.status_code==200 and again.json()["duplicate"] is True
+        different=client.post("/api/csv/lock",headers={"Origin":"https://desk.example","Content-Type":"text/csv"},content="symbol,direction\nXYZ,LONG\n")
+        assert different.status_code==409
+        settings={"size_mode":"QUANTITY","quantity":2,"capital_per_stock":"100000",
+                  "trigger_mode":"FIRST_CROSS_ANY_DIRECTION","stop_mode":"PERCENT",
+                  "stop_percent":"1.5","eod_time":"15:00"}
+        updated=client.put("/api/settings",headers={"Origin":"https://desk.example"},json=settings)
+        assert updated.status_code==200 and updated.json()["settings"]["trigger_mode"]=="FIRST_CROSS_ANY_DIRECTION"
+        on=client.put("/api/live/control",headers={"Origin":"https://desk.example"},json={"enabled":True})
+        assert on.status_code==503 and fake.read_control() is False
+        off=client.put("/api/live/control",headers={"Origin":"https://desk.example"},json={"enabled":False})
+        assert off.status_code==200 and fake.read_control() is False
+
+
+def test_list_can_unlock_change_and_reset_before_order_activity(monkeypatch,tmp_path):
+    fake=setup_service(monkeypatch,tmp_path)
+    monkeypatch.setattr(service,"session_coordinator",None)
+    headers={"Origin":"https://desk.example","Content-Type":"text/csv"}
+    with TestClient(service.app) as client:
+        client.post("/api/auth/login",headers={"Origin":"https://desk.example"},
+                    json={"password":"test-dashboard-password"})
+        first=client.post("/api/csv/lock",headers=headers,content="symbol,direction\nABC,LONG\n")
+        assert first.status_code==200
+        unlocked=client.post("/api/csv/unlock",headers={"Origin":"https://desk.example"})
+        assert unlocked.status_code==200 and not fake.session(service.current_day())["locked"]
+        replacement=client.post("/api/csv/lock",headers=headers,content="symbol,direction\nXYZ,SHORT\n")
+        assert replacement.status_code==200 and replacement.json()["selection"][0]["symbol"]=="XYZ"
+        reset=client.post("/api/csv/reset",headers={"Origin":"https://desk.example"})
+        assert reset.status_code==200
+        assert fake.session(service.current_day())["selection"] is None
+
+
+def test_list_unlock_is_blocked_when_live_is_on_or_activity_exists(monkeypatch,tmp_path):
+    fake=setup_service(monkeypatch,tmp_path)
+    monkeypatch.setattr(service,"session_coordinator",None)
+    with TestClient(service.app) as client:
+        client.post("/api/auth/login",headers={"Origin":"https://desk.example"},
+                    json={"password":"test-dashboard-password"})
+        headers={"Origin":"https://desk.example","Content-Type":"text/csv"}
+        assert client.post("/api/csv/lock",headers=headers,content="symbol,direction\nABC,LONG\n").status_code==200
+        fake.enabled=True
+        blocked=client.post("/api/csv/unlock",headers={"Origin":"https://desk.example"})
+        assert blocked.status_code==409
+        fake.enabled=False
+        fake.sessions[service.current_day()]["activity"]=True
+        blocked=client.post("/api/csv/unlock",headers={"Origin":"https://desk.example"})
+        assert blocked.status_code==409
+
+

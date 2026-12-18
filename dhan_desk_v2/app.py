@@ -1,0 +1,611 @@
+"""Standalone FastAPI entry point for the newly authored Dhan desk."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import date, datetime, time as day_time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict
+
+from dhan_desk_v2.auth import issue_session, valid_session
+from dhan_desk_v2.dhan_api import DhanApi
+from dhan_desk_v2.domain import DeskSettings, parse_selection_csv
+from dhan_desk_v2.instrument_map import DhanInstrumentMaster
+from dhan_desk_v2.ledger import PostgresLedger
+from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
+from dhan_desk_v2.runtime import DhanExecutionRuntime
+from dhan_desk_v2.market_feed import Tick
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+IST = ZoneInfo("Asia/Kolkata")
+STATIC = Path(__file__).parent / "static"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ledger: PostgresLedger | None = None
+dhan: DhanApi | None = None
+instrument_master=DhanInstrumentMaster()
+session_coordinator:DhanSessionCoordinator|None=None
+execution_runtime:DhanExecutionRuntime|None=None
+auth_state = {"state": "NOT_CONFIGURED", "last_success": None, "error": None}
+auth_thread: threading.Thread | None = None
+runtime_thread: threading.Thread | None = None
+stop_auth = threading.Event()
+stop_runtime = threading.Event()
+last_fallback_poll = 0.0
+login_attempts: dict[str, list[float]] = {}
+login_attempts_lock = threading.Lock()
+
+
+def current_day() -> date:
+    now = datetime.now(IST)
+    return (now - timedelta(days=1)).date() if now.time() < day_time(7, 0) else now.date()
+
+
+def load_universe() -> set[str]:
+    path = Path(os.environ.get("DHAN_MIS_UNIVERSE_FILE", "") or
+                PROJECT_ROOT / "data" / "dhan_mis_symbols.txt")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    if path.suffix.lower() == ".json":
+        try:
+            payload = json.loads(raw)
+            values = payload.get("tradable_symbols") or payload.get("search_symbols") or []
+            return {str(value).strip().upper() for value in values if str(value).strip()}
+        except (TypeError, ValueError):
+            return set()
+    values = raw.splitlines()
+    return {line.strip().split(",", 1)[0].upper() for line in values
+            if line.strip() and not line.lower().startswith("symbol")}
+
+
+def _next_login_time(now: datetime) -> datetime:
+    """Schedule the next daily refresh or refresh shortly before expiry."""
+    candidates = [now.replace(hour=8, minute=0, second=0, microsecond=0)]
+    if dhan is not None:
+        token_expiry = getattr(dhan, "token_expiry", None)
+        token_created_at = getattr(dhan, "token_created_at", None)
+        if token_expiry:
+            candidates.append(token_expiry.astimezone(IST) - timedelta(minutes=15))
+        if token_created_at:
+            candidates.append(token_created_at.astimezone(IST) + timedelta(hours=23))
+    future = [candidate for candidate in candidates if candidate > now]
+    if future:
+        return min(future)
+    return candidates[0] + timedelta(days=1)
+
+
+def ensure_runtime_components() -> bool:
+    global execution_runtime, session_coordinator
+    if dhan is None or ledger is None:
+        return False
+    if execution_runtime is not None and session_coordinator is not None:
+        return True
+    execution_runtime = DhanExecutionRuntime(broker=dhan, store=ledger,
+        readiness=runtime_readiness, settings=runtime_settings)
+    session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
+        on_tick_callback=_runtime_tick,
+        on_opening_range_callback=_runtime_opening_range)
+    saved = ledger.session(current_day())
+    if saved.get("locked") and saved.get("mapping"):
+        try:
+            execution_runtime.load_session(current_day(), saved["selection"],
+                saved["mapping"], ledger.opening_ranges(current_day()))
+            session_coordinator.configure(current_day(), saved["selection"], saved["mapping"])
+        except Exception:
+            # The service remains available; the next mapping refresh can retry.
+            pass
+    return True
+
+
+def auto_login_worker() -> None:
+    """Renew Dhan authentication on startup, daily, and before token expiry."""
+    global dhan
+    next_run = time.monotonic()
+    while not stop_auth.is_set():
+        delay = max(0.0, next_run - time.monotonic())
+        if stop_auth.wait(delay):
+            return
+        if dhan is None:
+            try:
+                dhan = DhanApi.from_environment()
+                ensure_runtime_components()
+            except ValueError:
+                auth_state.update(state="NEEDS_SETUP", error="Dhan credentials are not configured")
+                next_run = time.monotonic() + 60
+                continue
+        auth_state.update(state="AUTHENTICATING", error=None)
+        try:
+            dhan.login()
+            auth_state.update(state="AUTHENTICATED", last_success=datetime.now(IST).isoformat(), error=None)
+            target = _next_login_time(datetime.now(IST))
+            next_run = time.monotonic() + max(60.0, (target - datetime.now(IST)).total_seconds())
+        except Exception as exc:
+            # Keep provider response bodies and credential material out of logs/UI.
+            auth_state.update(state="FAILED", error=type(exc).__name__)
+            next_run = time.monotonic() + 300
+
+
+def runtime_settings() -> DeskSettings:
+    if ledger is None:
+        return DeskSettings()
+    saved = ledger.settings()
+    return DeskSettings(size_mode=str(saved.get("size_mode", "QUANTITY")),
+        quantity=int(saved.get("quantity", 2)),
+        capital_per_stock=Decimal(str(saved.get("capital_per_stock", "100000"))),
+        trigger_mode=str(saved.get("trigger_mode", "SIGNAL_DIRECTION")),
+        stop_mode=str(saved.get("stop_mode", "OFF")),
+        stop_percent=Decimal(str(saved.get("stop_percent", "1"))),
+        eod_time=str(saved.get("eod_time", "15:00")))
+
+
+def runtime_readiness() -> dict[str, bool]:
+    day = current_day()
+    current = ledger.session(day) if ledger else {}
+    selection = current.get("selection") or []
+    mapping = current.get("mapping") or {}
+    try:
+        ledger_ok = bool(ledger and ledger.read_control() is not None)
+    except Exception:
+        ledger_ok = False
+    try:
+        live_switch = bool(ledger and ledger.read_control())
+    except Exception:
+        live_switch = False
+    opening_ranges = getattr(ledger, "opening_ranges", None)
+    ranges = opening_ranges(day) if ledger and mapping and opening_ranges else {}
+    feed_snapshot = session_coordinator.snapshot() if session_coordinator else {}
+    feed_age = feed_snapshot.get("last_tick_age_seconds")
+    now_minutes = datetime.now(IST).hour * 60 + datetime.now(IST).minute
+    in_entry_window = 9 * 60 + 16 <= now_minutes < 9 * 60 + 30
+    feed_ok = bool(session_coordinator and session_coordinator.feed_state == "CONNECTED" and
+                   (not in_entry_window or (feed_age is not None and feed_age <= 90)))
+    return {
+        "dhan_authenticated": bool(dhan and dhan.authenticated),
+        "ledger_healthy": ledger_ok,
+        "mapping_fresh": bool(current.get("locked") and mapping),
+        "opening_candle_complete": bool(mapping and
+                                         all(symbol in ranges for symbol in mapping)),
+        "market_feed_fresh": feed_ok,
+        "market_window": in_entry_window,
+        "live_switch": live_switch,
+    }
+
+
+def _runtime_tick(tick) -> None:
+    if execution_runtime is not None:
+        try:
+            execution_runtime.on_tick(tick)
+        except Exception:
+            # A bad tick must not kill the websocket callback thread.
+            pass
+
+
+def _runtime_opening_range(symbol: str, candle: dict) -> None:
+    if execution_runtime is not None:
+        execution_runtime.set_opening_range(symbol, candle)
+
+
+def _book_rows(value):
+    if isinstance(value, list):
+        return [row for row in value if isinstance(row, dict)]
+    if isinstance(value, dict):
+        data=value.get("data")
+        if isinstance(data, list):
+            return [row for row in data if isinstance(row, dict)]
+        return [value]
+    return []
+
+
+def reconcile_broker_books() -> None:
+    """Resolve acknowledged/unknown intents from Dhan's durable books."""
+    if execution_runtime is None or ledger is None or dhan is None or not dhan.authenticated:
+        return
+    day=current_day()
+    books=dhan.account_books()
+    ledger.save_broker_books(day,books)
+    orders=_book_rows(books.get("orders"))
+    positions=_book_rows(books.get("positions"))
+    position_by_security={}
+    for row in positions:
+        try:
+            if row.get("securityId") is not None and int(row.get("netQty", 0) or 0) != 0:
+                position_by_security[str(row["securityId"])] = row
+        except (TypeError, ValueError):
+            continue
+    ranges=ledger.opening_ranges(day)
+    for intent in ledger.pending_intents(day):
+        try:
+            correlation=str(intent.get("correlation_id") or "")
+            broker_order=str(intent.get("broker_order_id") or "")
+            order=next((row for row in orders if str(row.get("orderId") or row.get("order_id") or "") == broker_order
+                        or str(row.get("correlationId") or row.get("correlation_id") or "") == correlation),None)
+            status=str((order or {}).get("orderStatus") or (order or {}).get("status") or "").upper()
+            if status in {"REJECTED","CANCELLED","EXPIRED"}:
+                ledger.update_intent(intent["intent_id"],status,{"broker_status":status})
+                continue
+            if intent.get("intent_type")=="EXIT":
+                position_id=intent.get("position_id")
+                if str(intent.get("security_id")) not in position_by_security:
+                    if position_id:
+                        ledger.close_position(position_id)
+                    ledger.update_intent(intent["intent_id"],"FILLED",{"reconciled":True})
+                continue
+            broker_position=position_by_security.get(str(intent.get("security_id")))
+            if not broker_position:
+                continue
+            net=int(broker_position.get("netQty",0) or 0)
+            direction="LONG" if net > 0 else "SHORT"
+            average=(broker_position.get("buyAvg") if direction=="LONG" else broker_position.get("sellAvg"))
+            average=average or broker_position.get("costPrice") or broker_position.get("averagePrice")
+            opening=ranges.get(intent["symbol"])
+            if not net or average is None or not opening:
+                continue
+            position_id=str(broker_position.get("positionId") or
+                            f"{day.isoformat()}-{intent['symbol']}-{intent['intent_id'][:12]}")
+            execution_runtime.confirm_fill(intent_id=intent["intent_id"],position_id=position_id,
+                session_date=day,symbol=intent["symbol"],security_id=str(intent["security_id"]),
+                direction=direction,quantity=abs(net),average_fill=Decimal(str(average)),
+                opening_high=Decimal(str(opening["high"])),opening_low=Decimal(str(opening["low"])))
+        except Exception:
+            # One malformed/rejected symbol must not block other symbols.
+            continue
+
+
+def runtime_worker() -> None:
+    """Run scheduled exits and broker reconciliation without blocking the feed."""
+    global last_fallback_poll
+    while not stop_runtime.wait(1.0):
+        if execution_runtime is None or ledger is None or dhan is None:
+            continue
+        try:
+            execution_runtime.on_timer()
+        except Exception:
+            pass
+        # If the WebSocket is unavailable, protect existing positions with a
+        # throttled batched REST LTP snapshot. This is an exit/stop fallback;
+        # it is never used to authorize a new entry.
+        now = datetime.now(IST)
+        if now.weekday() < 5 and day_time(9, 15) <= now.time() < day_time(15, 5):
+            feed_state = session_coordinator.feed_state if session_coordinator else "NOT_CONFIGURED"
+            if feed_state != "CONNECTED" and time.monotonic() - last_fallback_poll >= 1.05:
+                try:
+                    positions = ledger.open_positions(current_day())
+                    ids = [position.security_id for position in positions if position.quantity]
+                    if ids:
+                        last_fallback_poll = time.monotonic()
+                        stamp = datetime.now(ZoneInfo("UTC"))
+                        for security_id, price in dhan.ltp(ids).items():
+                            _runtime_tick(Tick(security_id, price, stamp, 0, stamp))
+                except Exception:
+                    pass
+        # Broker books are deliberately polled only while authenticated. The
+        # result is persisted for reconciliation/observability; writes are
+        # never retried based on a transport exception.
+        if int(time.monotonic()) % 5 == 0 and dhan.authenticated:
+            try:
+                reconcile_broker_books()
+            except Exception:
+                pass
+
+
+def startup() -> None:
+    global ledger, dhan, auth_thread, runtime_thread, session_coordinator, execution_runtime
+    session_coordinator = None
+    execution_runtime = None
+    dhan = None
+    database_url = os.environ.get("LIVE_DATABASE_URL", "")
+    if not database_url:
+        raise RuntimeError("LIVE_DATABASE_URL is required; in-memory trading state is disabled")
+    ledger = PostgresLedger(database_url)
+    ledger.initialize()
+    stop_auth.clear()
+    try:
+        dhan = DhanApi.from_environment()
+    except ValueError:
+        dhan = None
+    ensure_runtime_components()
+    auth_thread = threading.Thread(target=auto_login_worker, name="dhan-daily-login", daemon=True)
+    auth_thread.start()
+    stop_runtime.clear()
+    runtime_thread = threading.Thread(target=runtime_worker, name="dhan-v2-runtime", daemon=True)
+    runtime_thread.start()
+
+
+def shutdown() -> None:
+    stop_runtime.set()
+    stop_auth.set()
+    if auth_thread:
+        auth_thread.join(timeout=2)
+    if runtime_thread:
+        runtime_thread.join(timeout=2)
+    if execution_runtime:
+        execution_runtime.stop()
+    if session_coordinator:
+        session_coordinator.stop()
+    if dhan:
+        dhan.logout_local()
+    if ledger and hasattr(ledger, "engine"):
+        ledger.engine.dispose()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    startup()
+    try:
+        yield
+    finally:
+        shutdown()
+
+
+app = FastAPI(title="Dhan Live Desk", docs_url=None, redoc_url=None,lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+def _ledger() -> PostgresLedger:
+    if ledger is None:
+        raise HTTPException(503, "Dhan ledger is not initialized")
+    return ledger
+
+
+def _secret() -> str:
+    value = os.environ.get("DASHBOARD_SESSION_SECRET", "")
+    if len(value) < 32:
+        raise HTTPException(503, "Dashboard session is not configured")
+    return value
+
+
+def require_login(request: Request) -> None:
+    token = request.cookies.get("dhan_desk_session", "")
+    if not valid_session(token, _secret()):
+        raise HTTPException(401, "Dashboard sign-in required")
+
+
+def require_origin(origin: str | None = Header(default=None)) -> None:
+    allowed = os.environ.get("DASHBOARD_PUBLIC_ORIGIN", "").rstrip("/")
+    if not allowed or not origin or not hmac.compare_digest(origin.rstrip("/"), allowed):
+        raise HTTPException(403, "Request origin is not allowed")
+
+
+class LoginBody(BaseModel):
+    password: str
+
+
+class SwitchBody(BaseModel):
+    model_config = ConfigDict(strict=True)
+    enabled: bool
+
+
+class SettingsBody(BaseModel):
+    size_mode: str = "QUANTITY"
+    quantity: int = 2
+    capital_per_stock: Decimal = Decimal("100000")
+    trigger_mode: str = "SIGNAL_DIRECTION"
+    stop_mode: str = "OFF"
+    stop_percent: Decimal = Decimal("1")
+    eod_time: str = "15:00"
+
+
+@app.get("/health")
+def health():
+    return {"status": "up", "service": "dhan-desk-v2",
+            "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
+            "market_feed": "NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
+
+
+@app.get("/ready")
+def ready():
+    runtime_checks = runtime_readiness() if ledger is not None else {}
+    checks = {"ledger": ledger is not None, "universe_loaded": bool(load_universe()),
+              "execution_runtime": execution_runtime is not None,
+              **runtime_checks}
+    return {"ready": all(checks.values()), "checks": checks,
+            "live_switch": False if ledger is None else ledger.read_control()}
+
+
+@app.get("/login")
+def login_page():
+    return FileResponse(STATIC / "login.html")
+
+
+@app.get("/")
+def dashboard():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.post("/api/auth/login")
+def login(body: LoginBody, request: Request, response: Response,
+          origin: str | None = Header(default=None)):
+    require_origin(origin)
+    client_key = request.client.host if request.client else "unknown"
+    expected = os.environ.get("DASHBOARD_PASSWORD", "")
+    if not expected or not hmac.compare_digest(body.password, expected):
+        now = time.monotonic()
+        with login_attempts_lock:
+            attempts = [at for at in login_attempts.get(client_key, []) if now - at < 900]
+            attempts.append(now)
+            login_attempts[client_key] = attempts
+            if len(attempts) >= 5:
+                raise HTTPException(429, "Too many sign-in attempts")
+        raise HTTPException(401, "Sign in failed")
+    with login_attempts_lock:
+        login_attempts.pop(client_key, None)
+    response.set_cookie("dhan_desk_session", issue_session(_secret()), httponly=True,
+                        secure=os.environ.get("DASHBOARD_COOKIE_SECURE", "true").lower() == "true",
+                        samesite="strict", max_age=12 * 60 * 60, path="/")
+    return {"authenticated": True}
+
+
+@app.post("/api/auth/logout", dependencies=[Depends(require_login), Depends(require_origin)])
+def logout(response: Response):
+    response.delete_cookie("dhan_desk_session", path="/")
+    return {"authenticated": False}
+
+
+@app.get("/api/state", dependencies=[Depends(require_login)])
+def state():
+    db = _ledger()
+    day = current_day()
+    current = db.session(day)
+    return {"session_date": day.isoformat(), "server_time": datetime.now(IST).isoformat(),
+            "selection": current, "settings": db.settings(),
+            "live_switch": db.read_control(), "dhan_auth": dict(auth_state),
+            "universe_count": len(load_universe()),
+            "mapping_ready":bool(current.get("mapping")),
+            "market_feed": {**({"state":"NOT_CONFIGURED"} if session_coordinator is None else session_coordinator.snapshot()),
+                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15-15:00 IST",
+                            "opening_range_after":"09:16 IST"},
+            "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
+            "readiness": runtime_readiness() if ledger else {},
+            "ready": bool(execution_runtime and runtime_readiness().get("dhan_authenticated") and
+                          runtime_readiness().get("mapping_fresh"))}
+
+
+@app.post("/api/csv/lock", dependencies=[Depends(require_login), Depends(require_origin)])
+async def lock_csv(request: Request):
+    db = _ledger()
+    try:
+        raw = (await request.body()).decode("utf-8")
+        selection = parse_selection_csv(raw, load_universe())
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from None
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    current=db.session(current_day())
+    if current["locked"]:
+        if current.get("sha256")==digest:
+            return {"locked":True,"sha256":digest,"selection":current.get("selection"),
+                    "mapping_ready":bool(current.get("mapping")),"duplicate":True}
+        raise HTTPException(409, "Unlock the current session list before replacing it")
+    db.save_selection(current_day(), selection, digest)
+    mapped=False
+    mapping_error=None
+    try:
+        mapping, mapping_errors = instrument_master.resolve_partial(
+            {x["symbol"] for x in selection}, load_universe())
+        payload={symbol:{"symbol":row.symbol,"security_id":row.security_id,
+                         "exchange_segment":row.exchange_segment,"instrument":row.instrument}
+                 for symbol,row in mapping.items()}
+        mapping_digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        db.save_mapping(current_day(),payload,mapping_digest)
+        if execution_runtime:
+            execution_runtime.load_session(current_day(),selection,payload,
+                db.opening_ranges(current_day()))
+        if session_coordinator:
+            session_coordinator.configure(current_day(),selection,payload)
+        mapped=bool(mapping)
+    except Exception as exc:
+        mapping_error=type(exc).__name__
+    return {"locked": True, "sha256": digest, "selection": selection,
+            "mapping_ready":mapped,"mapping_error":mapping_error,
+            "mapping_errors": mapping_errors if 'mapping_errors' in locals() else {}}
+
+
+@app.post("/api/csv/unlock", dependencies=[Depends(require_login), Depends(require_origin)])
+def unlock_csv():
+    db=_ledger()
+    try:
+        changed=db.unlock_selection(current_day())
+        if changed and session_coordinator:
+            session_coordinator.clear_selection()
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(503,"Could not safely stop the Dhan feed: "+type(exc).__name__) from None
+    return {"unlocked":True,"changed":changed,
+            "feed_state":"NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
+
+
+@app.post("/api/csv/reset", dependencies=[Depends(require_login), Depends(require_origin)])
+def reset_csv():
+    db=_ledger()
+    try:
+        changed=db.reset_selection(current_day())
+        if changed and session_coordinator:
+            session_coordinator.clear_selection()
+    except ValueError as exc:
+        raise HTTPException(409,str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(503,"Could not safely stop the Dhan feed: "+type(exc).__name__) from None
+    return {"reset":True,"changed":changed,
+            "feed_state":"NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
+
+
+@app.post("/api/mapping/refresh",dependencies=[Depends(require_login),Depends(require_origin)])
+def refresh_mapping():
+    db=_ledger()
+    current=db.session(current_day())
+    if not current.get("locked") or not current.get("selection"):
+        raise HTTPException(409,"Lock the current session CSV before mapping")
+    try:
+        mapping, mapping_errors = instrument_master.resolve_partial(
+            {x["symbol"] for x in current["selection"]}, load_universe())
+        payload={symbol:{"symbol":row.symbol,"security_id":row.security_id,
+                         "exchange_segment":row.exchange_segment,"instrument":row.instrument}
+                 for symbol,row in mapping.items()}
+        digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        db.save_mapping(current_day(),payload,digest)
+        if execution_runtime:
+            execution_runtime.load_session(current_day(),current["selection"],payload,
+                db.opening_ranges(current_day()))
+        if session_coordinator:
+            session_coordinator.configure(current_day(),current["selection"],payload)
+    except Exception as exc:
+        raise HTTPException(503,"Dhan mapping refresh failed: "+type(exc).__name__) from None
+    return {"mapping_ready":bool(mapping),"mapping":payload,"mapping_errors":mapping_errors,
+            "mapping_sha256":digest,
+            "feed_state":"NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
+
+
+@app.get("/api/settings", dependencies=[Depends(require_login)])
+def get_settings():
+    return _ledger().settings()
+
+
+@app.put("/api/settings", dependencies=[Depends(require_login), Depends(require_origin)])
+def put_settings(body: SettingsBody):
+    db = _ledger()
+    if db.read_control():
+        raise HTTPException(409, "Turn the live switch OFF before changing settings")
+    try:
+        policy = DeskSettings(size_mode=body.size_mode, quantity=body.quantity,
+            capital_per_stock=body.capital_per_stock, trigger_mode=body.trigger_mode,
+            stop_mode=body.stop_mode, stop_percent=body.stop_percent,
+            eod_time=body.eod_time).validate()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    saved = {"size_mode": policy.size_mode, "quantity": policy.quantity,
+             "capital_per_stock": str(policy.capital_per_stock), "trigger_mode": policy.trigger_mode,
+             "stop_mode": policy.stop_mode, "stop_percent": str(policy.stop_percent),
+             "eod_time": policy.eod_time}
+    db.update_settings(saved)
+    return {"saved": True, "settings": saved}
+
+
+@app.put("/api/live/control", dependencies=[Depends(require_login), Depends(require_origin)])
+def put_live_control(body: SwitchBody):
+    if body.enabled:
+        if execution_runtime is None or dhan is None:
+            raise HTTPException(503, "Dhan execution runtime is not connected")
+        checks = runtime_readiness()
+        required = ("dhan_authenticated", "ledger_healthy", "mapping_fresh")
+        if not all(checks.get(key) is True for key in required):
+            raise HTTPException(409, "Dhan, ledger, and exact session mapping must be ready")
+        _ledger().set_control(True)
+        return {"live_switch": True, "readiness": runtime_readiness()}
+    _ledger().set_control(False)
+    return {"live_switch": False}
+

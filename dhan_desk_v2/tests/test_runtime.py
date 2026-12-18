@@ -1,0 +1,109 @@
+from datetime import date, datetime
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from dhan_desk_v2.domain import DeskSettings
+from dhan_desk_v2.market_feed import Tick
+from dhan_desk_v2.runtime import DhanExecutionRuntime, Position
+
+
+IST=ZoneInfo("Asia/Kolkata")
+
+
+class Store:
+    def __init__(self,positions=None):
+        self.positions=list(positions or [])
+        self.intents={}
+    def reserve_intent(self,record):
+        current=self.intents.get(record["intent_id"])
+        if current and current["status"]!="BLOCKED_BEFORE_SEND":
+            return False
+        self.intents[record["intent_id"]]={**record,"status":"RESERVED"}
+        return True
+    def update_intent(self,intent_id,status,detail):
+        self.intents[intent_id].update(status=status,**detail)
+    def open_positions(self,day): return list(self.positions)
+    def confirm_position(self,*args): pass
+
+
+class Broker:
+    def __init__(self,raises=False):
+        self.calls=[]
+        self.raises=raises
+    def market_order(self,**payload):
+        self.calls.append(payload)
+        if self.raises: raise TimeoutError("mock transport timeout")
+        return {"orderId":f"mock-{len(self.calls)}"}
+
+
+def ready(**overrides):
+    result={key:True for key in (
+        "research_complete","dhan_authenticated","account_bound","trading_ip_verified",
+        "ledger_healthy","mapping_fresh","opening_candle_complete","market_feed_fresh",
+        "broker_books_fresh","market_window","live_switch")}
+    result.update(overrides)
+    return result
+
+
+def test_fresh_orb_cross_submits_once_through_mock_broker():
+    now=[datetime(2026,12,18,9,20,tzinfo=IST)]
+    store=Store()
+    broker=Broker()
+    runtime=DhanExecutionRuntime(broker=broker,store=store,readiness=lambda:ready(),
+        settings=lambda:DeskSettings(quantity=2),clock=lambda:now[0])
+    runtime.load_session(date(2026,12,18),[{"symbol":"ABC","direction":"LONG"}],
+        {"ABC":{"security_id":"12345"}},{"ABC":{"high":"100","low":"95"}})
+    stamp=datetime(2026,12,18,3,50,tzinfo=ZoneInfo("UTC"))
+    runtime.on_tick(Tick("12345",Decimal("100"),stamp,1,stamp))
+    result=runtime.on_tick(Tick("12345",Decimal("100.1"),stamp,1,stamp))
+    assert result[0]["status"]=="ACKNOWLEDGED"
+    assert len(broker.calls)==1
+    assert broker.calls[0]["security_id"]=="12345"
+    assert broker.calls[0]["direction"]=="LONG" and broker.calls[0]["quantity"]==2
+
+
+def test_entry_fails_closed_when_a_required_operational_gate_is_missing():
+    now=datetime(2026,12,18,9,20,tzinfo=IST)
+    store=Store()
+    broker=Broker()
+    runtime=DhanExecutionRuntime(broker=broker,store=store,
+        readiness=lambda:ready(market_feed_fresh=False),settings=lambda:DeskSettings(),clock=lambda:now)
+    runtime.load_session(date(2026,12,18),[{"symbol":"ABC","direction":"LONG"}],
+        {"ABC":{"security_id":"12345"}},{"ABC":{"high":"100","low":"95"}})
+    stamp=now.astimezone(ZoneInfo("UTC"))
+    runtime.on_tick(Tick("12345",Decimal("100"),stamp,1,stamp))
+    result=runtime.on_tick(Tick("12345",Decimal("101"),stamp,1,stamp))
+    assert result[0]["status"]=="BLOCKED"
+    assert broker.calls==[]
+
+
+def test_eod_timer_submits_without_a_market_tick_and_unknown_is_not_retried():
+    day=date(2026,12,18)
+    position=Position("pos-1",day,"ABC","12345","LONG",2,Decimal("100"),
+                      Decimal("105"),Decimal("95"),None)
+    now=datetime(2026,12,18,15,0,tzinfo=IST)
+    store=Store([position])
+    broker=Broker(raises=True)
+    runtime=DhanExecutionRuntime(broker=broker,store=store,
+        readiness=lambda:ready(market_feed_fresh=False),settings=lambda:DeskSettings(eod_time="15:00"),
+        clock=lambda:now)
+    runtime.load_session(day,[{"symbol":"ABC","direction":"LONG"}],
+        {"ABC":{"security_id":"12345"}})
+    first=runtime.on_timer()
+    second=runtime.on_timer()
+    assert first[0]["status"]=="SUBMISSION_UNKNOWN"
+    assert second[0]["status"]=="DUPLICATE_OR_ALREADY_RESERVED"
+    assert len(broker.calls)==1
+
+
+def test_eod_timer_waits_until_configured_exit_time():
+    position=Position("pos-1",date(2026,12,18),"ABC","12345","LONG",1,
+                      Decimal("100"),Decimal("105"),Decimal("95"),None)
+    now=datetime(2026,12,18,14,59,tzinfo=IST)
+    broker=Broker()
+    runtime=DhanExecutionRuntime(broker=broker,store=Store([position]),readiness=lambda:ready(),
+        settings=lambda:DeskSettings(eod_time="15:00"),clock=lambda:now)
+    runtime.load_session(date(2026,12,18),[],{},None)
+    assert runtime.on_timer()==[]
+    assert broker.calls==[]
+
