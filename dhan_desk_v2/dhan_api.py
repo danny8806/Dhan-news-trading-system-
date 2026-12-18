@@ -16,6 +16,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
+from requests.adapters import HTTPAdapter
 
 AUTH_URL = "https://auth.dhan.co/app/generateAccessToken"
 API_URL = "https://api.dhan.co/v2"
@@ -40,6 +41,13 @@ class DhanApi:
         self._pin = pin
         self._totp_secret = totp_secret
         self._session = session or requests.Session()
+        # Keep TLS connections warm across the pre-open batch and broker-book
+        # reads. The reference gap system avoids reconnecting for each request.
+        if session is None:
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32,
+                                  max_retries=0, pool_block=False)
+            self._session.mount("https://", adapter)
+            self._session.mount("http://", adapter)
         self._lock = threading.RLock()
         self._token = ""
         self._expires_at: datetime | None = None
@@ -101,10 +109,25 @@ class DhanApi:
             token = self._token
         if not token:
             raise RuntimeError("Dhan session is not authenticated")
-        response = self._session.request(method, API_URL + path,
-            headers={"access-token": token, "client-id": self.client_id,
-                     "Accept": "application/json", "Content-Type": "application/json"},
-            json=payload, timeout=timeout, allow_redirects=False)
+        headers={"access-token": token, "client-id": self.client_id,
+                 "Accept": "application/json", "Content-Type": "application/json"}
+        # GETs and broker-read POSTs are safe to retry once. Order writes are
+        # intentionally excluded: an uncertain order must be reconciled, never
+        # duplicated by a transport retry.
+        read_only = path != "/orders"
+        attempts = 2 if read_only else 1
+        response = None
+        for attempt in range(attempts):
+            try:
+                response = self._session.request(method, API_URL + path,
+                    headers=headers, json=payload, timeout=timeout,
+                    allow_redirects=False)
+                break
+            except requests.RequestException:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.1)
+        assert response is not None
         if response.status_code in (401, 403):
             with self._lock:
                 if self._token == token:
