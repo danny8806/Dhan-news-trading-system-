@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Callable
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.domain import DeskSettings, orb_cross, quantity_for, stop_price
@@ -49,7 +50,8 @@ class DhanExecutionRuntime:
     retries a write. Broker books must resolve it before another entry/exit.
     """
     def __init__(self, *, broker, store, readiness: Callable[[],dict],
-                 settings: Callable[[],DeskSettings], clock=lambda:datetime.now(IST)):
+                 settings: Callable[[],DeskSettings], clock=lambda:datetime.now(IST),
+                 async_orders: bool = False):
         self.broker=broker
         self.store=store
         self.readiness=readiness
@@ -65,6 +67,12 @@ class DhanExecutionRuntime:
         self._positions:dict[str,Position]={}
         self._settings_cache:DeskSettings|None=None
         self._closed=threading.Event()
+        self._order_pool=(ThreadPoolExecutor(max_workers=8,
+            thread_name_prefix="dhan-v2-order") if async_orders else None)
+        if self._order_pool is not None:
+            warmers=[self._order_pool.submit(lambda: None) for _ in range(8)]
+            for future in warmers:
+                future.result(timeout=2)
 
     def load_session(self, session_date:date, signals:list[dict], mappings:dict,
                      opening_ranges:dict[str,dict]|None=None) -> None:
@@ -107,6 +115,22 @@ class DhanExecutionRuntime:
 
     def _intent_id(self, kind:str, session:date, key:str) -> str:
         return hashlib.sha256(f"dhan-desk-v2:{session}:{kind}:{key}".encode()).hexdigest()
+
+    def _dispatch(self, *, kind:str, session:date, symbol:str, security_id:str,
+                  direction:str, quantity:int, position_id:str|None=None,
+                  reason:str|None=None) -> dict:
+        if self._order_pool is None:
+            return self._submit(kind=kind, session=session, symbol=symbol,
+                security_id=security_id, direction=direction, quantity=quantity,
+                position_id=position_id, reason=reason)
+        if self._closed.is_set():
+            return {"status":"BLOCKED","reason":"runtime_stopping",
+                    "intent_id":self._intent_id(kind,session,position_id or symbol)}
+        intent_id=self._intent_id(kind,session,position_id or symbol)
+        self._order_pool.submit(self._submit, kind=kind, session=session,
+            symbol=symbol, security_id=security_id, direction=direction,
+            quantity=quantity, position_id=position_id, reason=reason)
+        return {"status":"QUEUED","intent_id":intent_id}
 
     def _submit(self, *, kind:str, session:date, symbol:str, security_id:str,
                 direction:str, quantity:int, position_id:str|None=None,
@@ -209,9 +233,9 @@ class DhanExecutionRuntime:
                     exit_candidates.append((pos,reason))
         # Never hold the shared quote-state lock across broker network I/O.
         if entry_candidate:
-            results.append(self._submit(kind="ENTRY",**entry_candidate))
+            results.append(self._dispatch(kind="ENTRY",**entry_candidate))
         for pos,reason in exit_candidates:
-            result=self._submit(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
+            result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
                 security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
                 quantity=pos.quantity,position_id=pos.position_id,reason=reason)
             result["reason"]=reason
@@ -230,7 +254,7 @@ class DhanExecutionRuntime:
         for pos in positions:
             if not pos.quantity:
                 continue
-            result=self._submit(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
+            result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
                 security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
                 quantity=pos.quantity,position_id=pos.position_id,reason="EOD")
             result["reason"]="EOD"
@@ -254,4 +278,6 @@ class DhanExecutionRuntime:
 
     def stop(self) -> None:
         self._closed.set()
+        if self._order_pool is not None:
+            self._order_pool.shutdown(wait=True, cancel_futures=False)
 
