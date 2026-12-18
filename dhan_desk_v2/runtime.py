@@ -23,6 +23,7 @@ REQUIRED_ENTRY_GATES=("dhan_authenticated","ledger_healthy","mapping_fresh",
     "opening_candle_complete","market_feed_fresh","market_window","live_switch")
 REQUIRED_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 REQUIRED_EOD_EXIT_GATES=("dhan_authenticated","ledger_healthy")
+ENTRY_MAX_ATTEMPTS=2
 EXIT_MAX_ATTEMPTS=2
 
 
@@ -127,7 +128,7 @@ class DhanExecutionRuntime:
         if kind=="ENTRY" and self._closed.is_set():
             self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"reason":"runtime_stopping"})
             return {"status":"BLOCKED","intent_id":intent_id}
-        attempts=EXIT_MAX_ATTEMPTS if kind=="EXIT" else 1
+        attempts=ENTRY_MAX_ATTEMPTS if kind=="ENTRY" else EXIT_MAX_ATTEMPTS
         self.store.update_intent(intent_id,"SUBMITTING",{"attempt":1})
         for attempt in range(1, attempts + 1):
             try:
