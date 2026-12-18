@@ -29,7 +29,9 @@ class Api:
 def test_danny_market_tick_window_is_applied_to_dhan_ticks():
     day=date(2026,12,18)
     ledger=Ledger()
-    coordinator=DhanSessionCoordinator(api=Api(),ledger=ledger,feed_factory=Feed)
+    received=[]
+    coordinator=DhanSessionCoordinator(api=Api(),ledger=ledger,feed_factory=Feed,
+                                       on_tick_callback=received.append)
     coordinator._session_date=day
     coordinator._mapping={"ABC":{"security_id":"12345"}}
     coordinator._accept_ticks=True
@@ -44,9 +46,9 @@ def test_danny_market_tick_window_is_applied_to_dhan_ticks():
     for stamp in stamps:
         coordinator.on_tick(Tick("12345",100.0,stamp,generation=1,
                                  received_at=datetime.now(timezone.utc)))
-    coordinator._tick_queue.join()
-    assert len(ledger.saved)==2
-    assert [row[4] for row in ledger.saved]==stamps[1:3]
+    assert len(received)==2
+    assert [row.exchange_time for row in received]==stamps[1:3]
+    assert ledger.saved==[]
 
 
 def test_partial_mapping_starts_feed_for_valid_symbols_only():
