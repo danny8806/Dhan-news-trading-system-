@@ -206,6 +206,41 @@ def test_tick_callback_does_not_wait_for_tick_persistence():
     assert saved == []
 
 
+def test_clear_and_reconfigure_restarts_the_candle_worker_pool():
+    class Feed:
+        def __init__(self, *args):
+            self.configured = []
+
+        def configure(self, instruments):
+            self.configured.append(list(instruments))
+
+        def clear(self):
+            pass
+
+        def stop(self):
+            pass
+
+    class Api:
+        client_id = "client"
+
+        def feed_token(self):
+            return "token"
+
+    class Ledger:
+        def opening_ranges(self, _day):
+            return {}
+
+    coordinator = DhanSessionCoordinator(api=Api(), ledger=Ledger(), feed_factory=Feed,
+                                         clock=lambda: datetime(2026, 12, 18, 8, 30, tzinfo=IST))
+    coordinator.configure(DAY, [{"symbol": "ABC", "direction": "LONG"}],
+                          {"ABC": {"security_id": "1"}})
+    coordinator.clear_selection()
+    coordinator.configure(DAY, [{"symbol": "XYZ", "direction": "SHORT"}],
+                          {"XYZ": {"security_id": "2"}})
+    assert coordinator.feed.configured == [["1"], ["2"]]
+    coordinator.stop()
+
+
 def test_read_only_dhan_request_retries_once_but_order_transport_does_not():
     class Response:
         status_code = 200
