@@ -57,7 +57,10 @@ class DhanExecutionRuntime:
         self._last_tick_meta:dict[str,tuple[int,datetime]]={}
         self._ranges:dict[str,dict]={}
         self._mappings:dict[str,dict]={}
+        self._mapping_by_id:dict[str,str]={}
         self._signals:dict[str,dict]={}
+        self._positions:dict[str,Position]={}
+        self._settings_cache:DeskSettings|None=None
         self._closed=threading.Event()
 
     def load_session(self, session_date:date, signals:list[dict], mappings:dict,
@@ -65,7 +68,10 @@ class DhanExecutionRuntime:
         with self._guard:
             self._signals={x["symbol"]:dict(x) for x in signals}
             self._mappings=dict(mappings)
+            self._mapping_by_id={str(row["security_id"]):symbol for symbol,row in mappings.items()}
             self._ranges=dict(opening_ranges or {})
+            self._positions={p.symbol:p for p in self.store.open_positions(session_date)}
+            self._settings_cache=None
             self._previous.clear()
             self._last_tick_meta.clear()
             self._session_date=session_date
@@ -74,6 +80,23 @@ class DhanExecutionRuntime:
         """Publish one validated opening range without resetting tick state."""
         with self._guard:
             self._ranges[symbol]=dict(opening_range)
+
+    def invalidate_settings_cache(self) -> None:
+        """Make the next decision reload settings after a dashboard update."""
+        with self._guard:
+            self._settings_cache=None
+
+    def refresh_positions(self) -> None:
+        """Refresh the hot position cache after broker-book reconciliation."""
+        with self._guard:
+            session=getattr(self,"_session_date",None)
+            if session is not None:
+                self._positions={p.symbol:p for p in self.store.open_positions(session)}
+
+    def _settings(self) -> DeskSettings:
+        if self._settings_cache is None:
+            self._settings_cache=self.settings_provider().validate()
+        return self._settings_cache
 
     @staticmethod
     def _all_passed(checks:dict, required:tuple[str,...]) -> bool:
@@ -122,8 +145,7 @@ class DhanExecutionRuntime:
         exit_candidates=[]
         now=self.clock().astimezone(IST)
         with self._guard:
-            mapping_by_id={str(v["security_id"]):k for k,v in self._mappings.items()}
-            symbol=mapping_by_id.get(tick.security_id)
+            symbol=self._mapping_by_id.get(tick.security_id)
             if not symbol:
                 return results
             current=Decimal(str(tick.price))
@@ -137,9 +159,9 @@ class DhanExecutionRuntime:
             self._last_tick_meta[symbol]=(tick.generation,received)
             signal=self._signals.get(symbol)
             orb=self._ranges.get(symbol)
-            settings=self.settings_provider().validate()
-            has_open_position=any(pos.symbol==symbol and pos.quantity
-                                  for pos in self.store.open_positions(self._session_date))
+            settings=self._settings()
+            position=self._positions.get(symbol)
+            has_open_position=bool(position and position.quantity)
             if (signal and orb and not has_open_position and previous is not None
                     and ENTRY_WINDOW_START<=now.time()<ENTRY_WINDOW_END):
                 direction=orb_cross(previous=previous,current=current,high=Decimal(str(orb["high"])),
@@ -150,7 +172,7 @@ class DhanExecutionRuntime:
                     if quantity>0:
                         entry_candidate={"session":self._session_date,"symbol":symbol,
                             "security_id":tick.security_id,"direction":direction,"quantity":quantity}
-            for pos in self.store.open_positions(self._session_date):
+            for pos in self._positions.values():
                 if pos.symbol!=symbol or not pos.quantity:
                     continue
                 should_exit=False
@@ -180,9 +202,9 @@ class DhanExecutionRuntime:
         now=self.clock().astimezone(IST)
         with self._guard:
             session=getattr(self,"_session_date",None)
-            if session is None or now.time()<time.fromisoformat(self.settings_provider().validate().eod_time):
+            if session is None or now.time()<time.fromisoformat(self._settings().eod_time):
                 return []
-            positions=self.store.open_positions(session)
+            positions=list(self._positions.values())
         results=[]
         for pos in positions:
             if not pos.quantity:
@@ -199,12 +221,14 @@ class DhanExecutionRuntime:
                      average_fill:Decimal, opening_high:Decimal, opening_low:Decimal) -> Position:
         if quantity<=0 or average_fill<=0 or direction not in {"LONG","SHORT"}:
             raise ValueError("Only broker-confirmed positive fills can create a position")
-        settings=self.settings_provider().validate()
+        settings=self._settings()
         stop=stop_price(direction=direction,fill=average_fill,mode=settings.stop_mode,
             percent=settings.stop_percent,orb_high=opening_high,orb_low=opening_low)
         position=Position(position_id,session_date,symbol,security_id,direction,quantity,
             average_fill,opening_high,opening_low,stop)
         self.store.confirm_position(intent_id,position)
+        with self._guard:
+            self._positions[symbol]=position
         return position
 
     def stop(self) -> None:
