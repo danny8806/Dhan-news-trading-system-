@@ -31,6 +31,7 @@ class DhanSessionCoordinator:
         self._session_date:date|None=None
         self._selection:list[dict]=[]
         self._mapping:dict[str,dict]={}
+        self._mapping_by_id:dict[str,str]={}
         self._accept_ticks=False
         self._last_tick_at:datetime|None=None
         self._tick_queue:queue.Queue=queue.Queue(maxsize=10000)
@@ -114,6 +115,7 @@ class DhanSessionCoordinator:
             self._session_date=session_date
             self._selection=[dict(x) for x in selection]
             self._mapping={k:dict(v) for k,v in mapping.items()}
+            self._mapping_by_id={str(row["security_id"]):symbol for symbol,row in mapping.items()}
             self._accept_ticks=True
         self._start_tick_writer()
         if not self._candle_thread or not self._candle_thread.is_alive():
@@ -130,13 +132,15 @@ class DhanSessionCoordinator:
         with self._guard:
             day=self._session_date
             mapping=dict(self._mapping)
+            if not self._mapping_by_id and mapping:
+                self._mapping_by_id={str(row["security_id"]):symbol for symbol,row in mapping.items()}
             accepting=self._accept_ticks
         if day is None or not accepting:
             return
         exchange_at=tick.exchange_time.astimezone(IST)
         if exchange_at.date()!=day or not time(9,15)<=exchange_at.time()<time(15,0):
             return
-        symbol=next((s for s,row in mapping.items() if str(row["security_id"])==tick.security_id),None)
+        symbol=self._mapping_by_id.get(tick.security_id)
         if symbol is None or tick.received_at is None:
             return
         with self._guard:
@@ -250,6 +254,7 @@ class DhanSessionCoordinator:
             self._session_date=None
             self._selection=[]
             self._mapping={}
+            self._mapping_by_id={}
             self._last_tick_at=None
             self._candle_thread=None
             self._stop=threading.Event()
