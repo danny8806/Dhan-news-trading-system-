@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time
@@ -34,8 +33,6 @@ class DhanSessionCoordinator:
         self._mapping_by_id:dict[str,str]={}
         self._accept_ticks=False
         self._last_tick_at:datetime|None=None
-        self._tick_queue:queue.Queue=queue.Queue(maxsize=10000)
-        self._tick_writer:threading.Thread|None=None
         # Dhan's configured data budget is five requests per second for this
         # workflow: five parallel symbols, then the next batch one second
         # later. Failed symbols stay in the queue and retry independently.
@@ -60,42 +57,6 @@ class DhanSessionCoordinator:
         self._candle_pool=ThreadPoolExecutor(max_workers=5,
                                              thread_name_prefix="dhan-v2-candle")
 
-    def _start_tick_writer(self) -> None:
-        if self._tick_writer and self._tick_writer.is_alive():
-            return
-        self._tick_writer=threading.Thread(target=self._tick_writer_loop,
-                                           name="dhan-v2-tick-writer",daemon=True)
-        self._tick_writer.start()
-
-    def _tick_writer_loop(self) -> None:
-        while True:
-            item=self._tick_queue.get()
-            try:
-                if item is None:
-                    return
-                self.ledger.save_tick(*item)
-            except Exception:
-                # A persistence hiccup must not stall the live feed. The next
-                # broker-book reconciliation remains the source of truth.
-                pass
-            finally:
-                self._tick_queue.task_done()
-
-    def _queue_tick_write(self, item:tuple) -> None:
-        try:
-            self._tick_queue.put_nowait(item)
-        except queue.Full:
-            # Prefer the newest quote when persistence falls behind.
-            try:
-                self._tick_queue.get_nowait()
-                self._tick_queue.task_done()
-            except queue.Empty:
-                pass
-            try:
-                self._tick_queue.put_nowait(item)
-            except queue.Full:
-                pass
-
     def configure(self, session_date:date, selection:list[dict], mapping:dict[str,dict]) -> None:
         selected = {x["symbol"] for x in selection}
         if not selection or not mapping or not set(mapping) <= selected:
@@ -117,7 +78,6 @@ class DhanSessionCoordinator:
             self._mapping={k:dict(v) for k,v in mapping.items()}
             self._mapping_by_id={str(row["security_id"]):symbol for symbol,row in mapping.items()}
             self._accept_ticks=True
-        self._start_tick_writer()
         if not self._candle_thread or not self._candle_thread.is_alive():
             self._stop.clear()
             self._candle_thread=threading.Thread(target=self._opening_candle_loop,
@@ -145,11 +105,8 @@ class DhanSessionCoordinator:
             return
         with self._guard:
             self._last_tick_at=tick.received_at
-        self._start_tick_writer()
         if self.on_tick_callback:
             self.on_tick_callback(tick)
-        self._queue_tick_write((day,symbol,tick.security_id,str(tick.price),tick.exchange_time,
-                                tick.received_at,tick.generation))
 
     def _opening_candle_loop(self,stop:threading.Event,day:date) -> None:
         attempted:set[str]=set()
@@ -246,10 +203,6 @@ class DhanSessionCoordinator:
         if self._candle_thread and self._candle_thread.is_alive():
             raise RuntimeError("Opening-candle request did not stop; refusing a new stock selection")
         self._candle_pool.shutdown(wait=True, cancel_futures=True)
-        if self._tick_writer and self._tick_writer.is_alive():
-            self._tick_queue.join()
-            self._tick_queue.put(None)
-            self._tick_writer.join(timeout=2)
         with self._guard:
             self._session_date=None
             self._selection=[]
@@ -268,8 +221,4 @@ class DhanSessionCoordinator:
         if self._candle_thread and self._candle_thread.is_alive():
             self._candle_thread.join(timeout=2)
         self._candle_pool.shutdown(wait=True, cancel_futures=True)
-        if self._tick_writer and self._tick_writer.is_alive():
-            self._tick_queue.join()
-            self._tick_queue.put(None)
-            self._tick_writer.join(timeout=2)
 
