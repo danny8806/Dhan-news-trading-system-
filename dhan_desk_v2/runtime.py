@@ -349,6 +349,13 @@ class DhanExecutionRuntime:
                       final_outcome="DUPLICATE_OR_ALREADY_RESERVED", intent_type=kind)
             return {"status":"DUPLICATE_OR_ALREADY_RESERVED","intent_id":intent_id}
         checks=self.readiness()
+        # Mapping and opening-range readiness are per-symbol. A failed symbol
+        # must not inherit the aggregate false state and block healthy symbols.
+        # Global gates remain shared and are enforced for every entry.
+        if kind == "ENTRY":
+            per_symbol = checks.get("symbol_readiness", {}).get(symbol)
+            if isinstance(per_symbol, dict):
+                checks = {**checks, **per_symbol}
         required=(REQUIRED_ENTRY_GATES if kind=="ENTRY" else
                   REQUIRED_EOD_EXIT_GATES if reason=="EOD" else REQUIRED_EXIT_GATES)
         if not self._all_passed(checks,required):

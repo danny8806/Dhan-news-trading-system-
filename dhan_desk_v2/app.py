@@ -369,7 +369,7 @@ def runtime_settings() -> DeskSettings:
         eod_time=str(saved.get("eod_time", "15:00")))
 
 
-def runtime_readiness() -> dict[str, bool | float | None]:
+def runtime_readiness() -> dict:
     day = current_day()
     try:
         current = ledger.session(day) if ledger else {}
@@ -388,7 +388,9 @@ def runtime_readiness() -> dict[str, bool | float | None]:
         live_switch = False
     opening_ranges = getattr(ledger, "opening_ranges", None)
     try:
-        ranges = opening_ranges(day) if ledger and mapping_complete and opening_ranges else {}
+        # Load whatever ranges exist. A missing range for one symbol must not
+        # hide valid ranges for the other symbols.
+        ranges = opening_ranges(day) if ledger and opening_ranges else {}
     except Exception:
         ranges = {}
     try:
@@ -405,8 +407,35 @@ def runtime_readiness() -> dict[str, bool | float | None]:
         last_message = order_update_supervisor.last_message_monotonic
         if last_message:
             order_message_age = max(0.0, time.monotonic() - last_message)
+    dhan_ok = bool(dhan and dhan.authenticated)
+    selected_symbols = {str(row.get("symbol", "")).upper()
+                       for row in (selection or []) if isinstance(row, dict)}
+    mapping_by_symbol = {str(symbol).upper(): row
+                         for symbol, row in (mapping or {}).items()}
+    id_counts: dict[str, int] = {}
+    for row in mapping_by_symbol.values():
+        if isinstance(row, dict):
+            security_id = str(row.get("security_id", ""))
+            id_counts[security_id] = id_counts.get(security_id, 0) + 1
+    ranges_by_symbol = {str(symbol).upper(): row
+                        for symbol, row in (ranges or {}).items()}
+    symbol_readiness: dict[str, dict[str, bool]] = {}
+    for symbol in selected_symbols:
+        row = mapping_by_symbol.get(symbol)
+        security_id = str(row.get("security_id", "")) if isinstance(row, dict) else ""
+        mapping_ok = (bool(current.get("locked")) and security_id.isdecimal()
+                      and int(security_id) > 0 and id_counts.get(security_id) == 1)
+        symbol_readiness[symbol] = {
+            "dhan_authenticated": dhan_ok,
+            "ledger_healthy": ledger_ok,
+            "mapping_fresh": mapping_ok,
+            "opening_candle_complete": bool(mapping_ok and symbol in ranges_by_symbol),
+            "market_feed_fresh": feed_ok,
+            "market_window": in_entry_window,
+            "live_switch": live_switch,
+        }
     return {
-        "dhan_authenticated": bool(dhan and dhan.authenticated),
+        "dhan_authenticated": dhan_ok,
         "ledger_healthy": ledger_ok,
         "mapping_fresh": bool(current.get("locked") and mapping_complete),
         "opening_candle_complete": bool(mapping_complete and
@@ -419,8 +448,11 @@ def runtime_readiness() -> dict[str, bool | float | None]:
                                     time.monotonic() - last_broker_books_monotonic <= 45.0 and
                                     not last_broker_books_error),
         "live_switch": live_switch,
+        # Entry dispatch consumes this per-symbol map. Aggregate fields remain
+        # useful for dashboard/health reporting and may be false when only a
+        # subset of selected symbols is ready.
+        "symbol_readiness": symbol_readiness,
     }
-
 
 def _runtime_tick(tick) -> None:
     if execution_runtime is not None:
@@ -1315,8 +1347,10 @@ def ready():
         live_switch = False if ledger is None else ledger.read_control()
     except Exception:
         live_switch = False
-    return {"ready": all(checks.values()), "checks": checks,
-            "live_switch": live_switch}
+    aggregate_checks = {key: value for key, value in checks.items()
+                       if key != "symbol_readiness"}
+    return {"ready": all(value is True for value in aggregate_checks.values()),
+            "checks": checks, "live_switch": live_switch}
 
 
 @app.get("/login")
