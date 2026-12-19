@@ -14,8 +14,10 @@
     </div>
     <div class="topright"><span class="status"><i class="dot" id="dhanDot"></i><span id="dhanStatus">Dhan connecting</span></span>
       <span class="status"><i class="dot" id="feedDot"></i><span id="feedStatus">Feed waiting</span></span>
+      <span class="status"><i class="dot" id="orderDot"></i><span id="orderStatus">Orders —</span></span>
       <span class="status" id="clockStatus">Session —</span><button class="logout" id="logout" type="button">Sign out</button></div>
   </header>
+
   <div class="primary-grid">
     <section class="panel selection-panel" id="selection">
       <div class="panel-head selection-head"><div class="section-heading"><span class="section-icon">◎</span>
@@ -37,37 +39,91 @@
       </div>
       <div class="helper" id="selectionMeta">Session reset runs at 19:00 IST with a 07:00 IST fallback. Unlock or reset is allowed only before order activity, with live OFF; an old reset marker never clears a newer selection. History is retained.</div>
     </section>
+
     <aside class="right-rail"><section class="panel live-card">
       <div class="panel-head live-head"><div class="live-title"><div class="live-icon">⌁</div><div><span class="section-kicker">02 / EXECUTION</span><h2>Dhan Live</h2><p>Opening-range entry and position management</p></div></div>
         <button class="btn gate off" id="liveGate" type="button" disabled title="Runtime is not yet connected"><i class="dot bad"></i><span>LIVE OFF</span></button></div>
       <div class="status-hero"><div class="status-check">◎</div><div class="status-hero-copy"><span class="section-kicker">SYSTEM READINESS</span><strong id="readinessTitle">Checking</strong><p id="readinessText">Loading service state.</p></div></div>
       <div class="status-list">
-        <div class="status-line"><span class="status-line-icon">◈</span><span><b>Market mapping</b><small id="mappingState">Waiting for Dhan mapping</small></span><span class="status-line-state">CHECK</span></div>
-        <div class="status-line"><span class="status-line-icon">⇄</span><span><b>Opening range</b><small>09:15 candle · evaluate after 09:16 IST</small></span><span class="status-line-state">CHECK</span></div>
-        <div class="status-line"><span class="status-line-icon">◉</span><span><b>Execution runtime</b><small id="runtimeState">Not connected</small></span><span class="status-line-state">BLOCKED</span></div>
+        <div class="status-line"><span class="status-line-icon">◈</span><span><b>Market mapping</b><small id="mappingState">Waiting for Dhan mapping</small></span><span class="status-line-state" id="mappingGateState">CHECK</span></div>
+        <div class="status-line"><span class="status-line-icon">⇄</span><span><b>Opening range</b><small id="rangeState">09:15 candle · evaluate after 09:16 IST</small></span><span class="status-line-state" id="rangeGateState">CHECK</span></div>
+        <div class="status-line"><span class="status-line-icon">⌁</span><span><b>Market feed</b><small id="feedState">Connecting to Dhan quote feed</small></span><span class="status-line-state" id="feedGateState">CHECK</span></div>
+        <div class="status-line"><span class="status-line-icon">◉</span><span><b>Execution runtime</b><small id="runtimeState">Not connected</small></span><span class="status-line-state" id="runtimeGateState">CHECK</span></div>
+        <div class="status-line"><span class="status-line-icon">⤴</span><span><b>Exit path</b><small id="exitState">Broker-reconciled exits need Dhan login and ledger health</small></span><span class="status-line-state" id="exitGateState">CHECK</span></div>
       </div>
       <div class="settings-disclosure"><div class="settings-title">Strategy &amp; risk settings <span>Sizing · ORB · SL · EOD</span></div>
         <form id="settingsForm"><div class="setting-grid">
           <div class="field"><label for="sizeMode">POSITION SIZE</label><select id="sizeMode"><option value="QUANTITY">Quantity per stock</option><option value="CAPITAL">Capital per stock</option></select></div>
-          <div class="field" id="quantityWrap"><label for="quantity">QUANTITY / STOCK</label><input id="quantity" type="number" min="1" max="100000" value="2"></div>
-          <div class="field hidden" id="capitalWrap"><label for="capital">CAPITAL / STOCK (₹)</label><input id="capital" type="number" min="1" value="100000"></div>
-          <div class="field"><label for="triggerMode">ORB TRIGGER</label><select id="triggerMode"><option value="SIGNAL_DIRECTION">Signal direction only</option><option value="FIRST_CROSS_ANY_DIRECTION">First cross either side</option></select></div>
+          <div class="field" id="quantityWrap"><label for="quantity">QUANTITY / STOCK</label><input id="quantity" type="number" min="1" max="100000" step="1" value="2"></div>
+          <div class="field hidden" id="capitalWrap"><label for="capital">CAPITAL / STOCK (₹)</label><input id="capital" type="number" min="1" step="1" value="100000"></div>
+          <div class="field"><label for="triggerMode">ORB TRIGGER</label><select id="triggerMode"><option value="SIGNAL_DIRECTION">Signal direction only</option><option value="FIRST_CROSS_ANY_DIRECTION">First cross either direction</option></select></div>
           <div class="field"><label for="stopMode">STOP LOSS</label><select id="stopMode"><option value="OFF">OFF</option><option value="ORB_HIGH_LOW">ORB high / low</option><option value="PERCENT">Percent from fill</option></select></div>
-          <div class="field"><label for="stopPercent">STOP %</label><input id="stopPercent" type="number" min="0.1" max="20" step="0.1" value="1"></div>
-          <div class="field"><label for="eodTime">EOD EXIT (IST)</label><input id="eodTime" type="time" min="09:00" max="15:00" value="15:00"></div>
-          <button class="btn btn-primary save-btn" type="submit">Save Settings</button>
+          <div class="field hidden" id="stopPercentWrap"><label for="stopPercent">STOP %</label><input id="stopPercent" type="number" min="0.1" max="20" step="0.1" value="1"></div>
+          <div class="field"><label for="eodTime">EOD EXIT (IST)</label><input id="eodTime" type="time" min="09:17" max="15:30" value="15:00"></div>
+          <button class="btn btn-primary save-btn" id="settingsSave" type="submit">Save Settings</button>
         </div><div class="helper" id="settingsStatus"></div></form>
       </div>
     </section></aside>
   </div>
-  <section class="metrics"><article class="metric metric-realized"><div class="metric-label">TODAY REALIZED P&amp;L</div><div class="metric-value">—</div><div class="metric-foot">Awaiting broker book</div></article>
-    <article class="metric metric-open"><div class="metric-label">OPEN P&amp;L</div><div class="metric-value">—</div><div class="metric-foot">Awaiting Dhan position sync</div></article>
-    <article class="metric metric-positions"><div class="metric-label">OPEN POSITIONS</div><div class="metric-value">—</div><div class="metric-foot">Broker-confirmed positions</div></article>
-    <article class="metric metric-lifetime"><div class="metric-label">DURABLE LEDGER</div><div class="metric-value" id="ledgerMetric">CHECK</div><div class="metric-foot">PostgreSQL state</div></article></section>
-  <section class="bottom-data-grid">
-    <section class="panel data-panel"><div class="panel-head"><div><span class="section-kicker">LIVE EXPOSURE</span><h2>Open Positions</h2><p>Dhan-confirmed positions, stops and scheduled exits.</p></div></div><div class="table-wrap"><table><thead><tr><th>SYMBOL</th><th>SIDE</th><th>QTY</th><th>AVG FILL</th><th>MARK</th><th>STOP</th><th>STATE</th></tr></thead><tbody><tr><td class="empty" colspan="7">Runtime is not connected.</td></tr></tbody></table></div></section>
-    <section class="panel activity-panel"><div class="panel-head"><div><span class="section-kicker">SYSTEM TELEMETRY</span><h2>Activity</h2><p>Login, mapping, opening candle, orders and exits.</p></div><span class="pill" id="updatedAt">Loading</span></div><ul class="event-list" id="events"><li>Waiting for service state.</li></ul></section>
+
+  <section class="metrics">
+    <article class="metric metric-realized"><div class="metric-label">TODAY REALIZED P&amp;L</div><div class="metric-value" id="metricRealized">—</div><div class="metric-foot" id="metricRealizedFoot">No closed trades yet</div></article>
+    <article class="metric metric-open"><div class="metric-label">OPEN P&amp;L</div><div class="metric-value" id="metricOpen">—</div><div class="metric-foot" id="metricOpenFoot">Awaiting Dhan position marks</div></article>
+    <article class="metric metric-positions"><div class="metric-label">OPEN POSITIONS</div><div class="metric-value" id="metricPositions">—</div><div class="metric-foot" id="metricPositionsFoot">Broker-confirmed positions</div></article>
+    <article class="metric metric-lifetime"><div class="metric-label">CUMULATIVE REALIZED</div><div class="metric-value" id="metricCumulative">—</div><div class="metric-foot" id="metricCumulativeFoot">Durable PostgreSQL ledger</div></article>
   </section>
-  <footer class="footer"><span><b>DD</b> DHAN LIVE DESK</span><span>All times Asia/Kolkata</span></footer>
-</main></div><script src="/static/app.js"></script>
+
+  <section class="panel positions-panel" id="positionsPanel">
+    <div class="panel-head"><div><span class="section-kicker">LIVE EXPOSURE</span><h2>Open Positions</h2><p>Broker-confirmed positions, live marks, stops and manual exits routed through Dhan.</p></div><span class="pill" id="positionsCount">0 open</span></div>
+    <div class="table-wrap"><table class="positions-table"><thead><tr><th>SYMBOL</th><th>SIDE</th><th class="num">QTY</th><th class="num">AVG FILL</th><th class="num">MARK</th><th class="num">P&amp;L</th><th class="num">STOP</th><th>STATE</th><th>ACTION</th></tr></thead>
+      <tbody id="positionsRows"><tr><td class="empty" colspan="9">Waiting for service state.</td></tr></tbody></table></div>
+    <div class="panel-foot-note" id="closeStatus">Initializing position view.</div>
+  </section>
+
+  <section class="analytics-grid">
+    <section class="panel"><div class="panel-head"><div><span class="section-kicker">PERFORMANCE</span><h2>Equity Curve</h2><p>Cumulative realized P&amp;L by session from the durable ledger.</p></div><span class="pill" id="equityPill">No data</span></div>
+      <div class="chart" id="equityChart" aria-label="Equity curve"><div class="empty">No equity history yet.</div></div></section>
+    <section class="panel history-panel"><div class="panel-head"><div><span class="section-kicker">SESSION LEDGER</span><h2>Daily History</h2><p>Realized P&amp;L, exits and closed trades by session.</p></div><span class="pill" id="historyPill">0 sessions</span></div>
+      <div class="table-wrap daily-table"><table><thead><tr><th>SESSION</th><th class="num">REALIZED P&amp;L</th><th class="num">CUMULATIVE</th><th class="num">EXIT FILLS</th><th class="num">CLOSED TRADES</th><th class="num">W / L</th></tr></thead>
+        <tbody id="historyRows"><tr><td class="empty" colspan="6">No history yet.</td></tr></tbody></table></div></section>
+  </section>
+
+  <section class="analytics-grid">
+    <section class="panel"><div class="panel-head"><div><span class="section-kicker">INSTRUMENT MAP</span><h2>Mapping Monitor</h2><p>Session CSV symbols and exact Dhan security IDs.</p></div><span class="pill" id="mappingMonitorPill">0 / 0 mapped</span></div>
+      <div class="table-wrap daily-table"><table><thead><tr><th>SYMBOL</th><th>SIDE</th><th>DHAN ID</th><th>SEGMENT</th><th>MAPPING</th><th>OPENING CANDLE</th></tr></thead>
+        <tbody id="mappingRows"><tr><td class="empty" colspan="6">Lock a session CSV to monitor mapping.</td></tr></tbody></table></div></section>
+    <section class="panel"><div class="panel-head"><div><span class="section-kicker">ENTRY WINDOW · 09:16–09:30 IST</span><h2>ORB Monitor</h2><p>Opening ranges, last accepted tick and entry-window state per symbol.</p></div><span class="pill" id="orbMonitorPill">0 / 0 ready</span></div>
+      <div class="table-wrap daily-table"><table><thead><tr><th>SYMBOL</th><th>SIDE</th><th class="num">ORB HIGH</th><th class="num">ORB LOW</th><th class="num">LAST</th><th class="num">TICK AGE</th><th>STATE</th></tr></thead>
+        <tbody id="orbRows"><tr><td class="empty" colspan="7">Lock and map a session CSV to monitor ORB.</td></tr></tbody></table></div></section>
+  </section>
+
+  <section class="bottom-data-grid">
+    <section class="panel orders-panel"><div class="panel-head"><div><span class="section-kicker">BLOTTER</span><h2>Orders &amp; Fills</h2><p>Durable order intents, failed gates and broker-executed fills.</p></div>
+      <div class="filebar"><button class="density-toggle" id="tabOrders" type="button" aria-pressed="true">Orders</button><button class="density-toggle" id="tabFills" type="button" aria-pressed="false">Fills</button><span class="pill" id="blotterPill">0 rows</span></div></div>
+      <div class="table-wrap" id="ordersWrap"><table><thead><tr><th>TIME</th><th>TYPE</th><th>SYMBOL</th><th>SIDE</th><th class="num">QTY</th><th>STATUS</th><th>REASON</th><th>ORDER / FLAGS</th></tr></thead>
+        <tbody id="orderRows"><tr><td class="empty" colspan="8">No order intents for this session.</td></tr></tbody></table></div>
+      <div class="table-wrap hidden" id="fillsWrap"><table><thead><tr><th>TIME</th><th>SYMBOL</th><th>TYPE</th><th>SIDE</th><th class="num">QTY</th><th class="num">PRICE</th><th class="num">REALIZED P&amp;L</th><th>REASON</th></tr></thead>
+        <tbody id="fillRows"><tr><td class="empty" colspan="8">No fills recorded for this session.</td></tr></tbody></table></div></section>
+    <section class="panel history-panel"><div class="panel-head"><div><span class="section-kicker">CLOSED POSITIONS</span><h2>Closed Trades</h2><p>Archived exits with entry/exit prices and realized P&amp;L.</p></div><span class="pill" id="tradesPill">0 trades</span></div>
+      <div class="table-wrap trade-scroll"><table><thead><tr><th>TIME</th><th>SYMBOL</th><th>SIDE</th><th class="num">QTY</th><th class="num">ENTRY</th><th class="num">EXIT</th><th class="num">REALIZED P&amp;L</th><th>REASON</th></tr></thead>
+        <tbody id="tradeRows"><tr><td class="empty" colspan="8">No closed trades for this session.</td></tr></tbody></table></div></section>
+    <section class="panel activity-panel"><div class="panel-head"><div><span class="section-kicker">SYSTEM TELEMETRY</span><h2>Activity</h2><p>Login, mapping, opening candle, orders, exits and manual actions.</p></div><span class="pill" id="updatedAt">Loading</span></div>
+      <ul class="event-list" id="events"><li>Waiting for service state.</li></ul></section>
+  </section>
+
+  <footer class="footer"><span><b>DD</b> DHAN LIVE DESK</span><span>All times Asia/Kolkata · marks come only from accepted Dhan ticks</span></footer>
+</main></div>
+
+<dialog class="confirm-dialog" id="closeDialog" aria-labelledby="closeDialogTitle">
+  <div class="confirm-box">
+    <span class="section-kicker">MANUAL EXIT · BROKER ROUTED</span>
+    <h2 id="closeDialogTitle">Close open position?</h2>
+    <p id="closeDialogText"></p>
+    <div class="confirm-actions">
+      <button class="btn btn-secondary" id="closeCancel" type="button">Cancel</button>
+      <button class="btn btn-primary" id="closeConfirm" type="button">Submit exit order</button>
+    </div>
+  </div>
+</dialog>
+<script src="/static/app.js"></script>
 </body></html>

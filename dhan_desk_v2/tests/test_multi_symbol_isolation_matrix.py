@@ -860,7 +860,8 @@ def stage_order_reserve_error(count, caplog, monkeypatch):
         wait_until(lambda: runtime.worker_errors() == ["RuntimeError"]
                    and len(store.intents_by_symbol()) == count - 1
                    and all(row["status"] == "ACKNOWLEDGED"
-                           for row in store.intents_by_symbol().values()),
+                           for row in store.intents_by_symbol().values())
+                   and runtime.telemetry()["inflight_orders"] == 0,
                    timeout=4.0, message="reserve failure isolation")
         assert len(broker.calls) == count - 1
         assert {call["security_id"] for call in broker.calls} == {

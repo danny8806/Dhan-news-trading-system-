@@ -190,6 +190,19 @@ class DhanExecutionRuntime:
         with self._guard:
             self._settings_cache=None
 
+    def latest_ticks(self) -> dict[str, dict]:
+        """Return the latest accepted in-memory price per mapped symbol."""
+        with self._guard:
+            output: dict[str, dict] = {}
+            for symbol, price in self._previous.items():
+                meta = self._last_tick_meta.get(symbol)
+                output[symbol] = {
+                    "price": float(price),
+                    "received_at": meta[1].isoformat() if meta else None,
+                    "generation": meta[0] if meta else None,
+                }
+            return output
+
     def refresh_positions(self) -> None:
         """Refresh the hot position cache after broker-book reconciliation."""
         with self._guard:
@@ -306,7 +319,7 @@ class DhanExecutionRuntime:
         record={"intent_id":intent_id,"correlation_id":correlation_id,
             "intent_type":kind,"session_date":session.isoformat(),"symbol":symbol,
             "security_id":security_id,"direction":direction,"quantity":quantity,
-            "position_id":position_id,"status":"RESERVED"}
+            "position_id":position_id,"status":"RESERVED","reason":reason}
         if not self.store.reserve_intent(record):
             log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
                       stage="order_reserve", retry_count=0,
@@ -322,7 +335,7 @@ class DhanExecutionRuntime:
                       stage="order_gates", error="ReadinessGateFailed", retry_count=0,
                       final_outcome="BLOCKED_BEFORE_SEND", intent_type=kind,
                       failed_gates=",".join(failed))
-            return {"status":"BLOCKED","intent_id":intent_id}
+            return {"status":"BLOCKED","intent_id":intent_id,"failed_gates":failed}
         if kind=="ENTRY" and self._closed.is_set():
             self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"reason":"runtime_stopping"})
             log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
@@ -548,6 +561,42 @@ class DhanExecutionRuntime:
                 results.append({"status":"ERROR","symbol":pos.symbol,"reason":"EOD",
                                 "error":type(exc).__name__})
         return results
+
+    def manual_close(self, position_id: str, fallback: dict | None = None) -> dict:
+        """Dispatch a broker-routed exit for an operator-selected live position.
+
+        This only creates/reserves the durable exit intent and submits the
+        broker order.  The position is never deleted here; reconciliation must
+        observe a terminal broker fill before the ledger archives it.
+        """
+        with self._guard:
+            live = next((p for p in self._positions.values()
+                         if p.position_id == position_id), None)
+        if live is not None:
+            if live.quantity <= 0:
+                return {"status": "NOT_FOUND", "position_id": position_id}
+            return self._dispatch(kind="EXIT", session=live.session_date,
+                symbol=live.symbol, security_id=live.security_id,
+                direction="SHORT" if live.direction == "LONG" else "LONG",
+                quantity=live.quantity, position_id=live.position_id,
+                reason="MANUAL")
+        if not fallback:
+            return {"status": "NOT_FOUND", "position_id": position_id}
+        try:
+            session = date.fromisoformat(str(fallback["session_date"]))
+            symbol = str(fallback["symbol"])
+            security_id = str(fallback["security_id"])
+            direction = str(fallback["direction"]).upper()
+            quantity = int(fallback["quantity"])
+        except (KeyError, TypeError, ValueError):
+            return {"status": "INVALID_POSITION", "position_id": position_id}
+        if (not symbol or not security_id or direction not in {"LONG", "SHORT"}
+                or quantity <= 0):
+            return {"status": "INVALID_POSITION", "position_id": position_id}
+        return self._dispatch(kind="EXIT", session=session, symbol=symbol,
+            security_id=security_id,
+            direction="SHORT" if direction == "LONG" else "LONG",
+            quantity=quantity, position_id=position_id, reason="MANUAL")
 
     def confirm_fill(self, *, intent_id:str, position_id:str, session_date:date,
                      symbol:str, security_id:str, direction:str, quantity:int,

@@ -92,7 +92,16 @@ def test_login_csv_settings_and_live_switch_fail_closed(monkeypatch,tmp_path):
         on=client.put("/api/live/control",headers={"Origin":"https://desk.example"},json={"enabled":True})
         assert on.status_code==200 and on.json()["live_switch"] is True
         assert fake.read_control() is True
-        assert on.json()["readiness"]["mapping_fresh"] is False
+        # Locking auto-maps the CSV, so mapping is fresh; unavailable runtime
+        # gates still keep the overall desk not ready/fail-closed.
+        readiness = on.json()["readiness"]
+        assert readiness["mapping_fresh"] is True
+        assert readiness["dhan_authenticated"] is False
+        assert readiness["ledger_healthy"] is True
+        state = client.get("/api/state").json()
+        assert state["ready"] is False
+        assert state["entry_ready"] is False
+        assert state["mapping_ready"] is True
         off=client.put("/api/live/control",headers={"Origin":"https://desk.example"},json={"enabled":False})
         assert off.status_code==200 and fake.read_control() is False
 
