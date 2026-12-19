@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import threading
 import time
@@ -23,6 +24,7 @@ from dhan_desk_v2.dhan_api import DhanApi
 from dhan_desk_v2.domain import DeskSettings, parse_selection_csv
 from dhan_desk_v2.instrument_map import DhanInstrumentMaster
 from dhan_desk_v2.ledger import PostgresLedger
+from dhan_desk_v2.observability import log_event
 from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
 from dhan_desk_v2.runtime import DhanExecutionRuntime
 from dhan_desk_v2.market_feed import Tick
@@ -36,6 +38,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 IST = ZoneInfo("Asia/Kolkata")
 STATIC = Path(__file__).parent / "static"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+logger = logging.getLogger(__name__)
 ledger: PostgresLedger | None = None
 dhan: DhanApi | None = None
 instrument_master=DhanInstrumentMaster()
@@ -56,6 +59,14 @@ last_broker_books_error: str | None = None
 login_attempts: dict[str, list[float]] = {}
 login_attempts_lock = threading.Lock()
 maintenance_thread: threading.Thread | None = None
+# Targets whose in-memory runtime/feed state has already been cleared by this
+# process.  A 19:00 marker for the next session is stored as RESET in the
+# ledger; the 07:00 fallback reports ALREADY_RESET, so this set makes the
+# one-time in-memory cleanup idempotent without wiping a newer selection.
+cleared_reset_targets: set[date] = set()
+cleared_reset_targets_lock = threading.Lock()
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 900.0
 
 
 def current_day() -> date:
@@ -80,10 +91,22 @@ def scheduled_reset_target(now: datetime):
     if now.time() >= day_time(19, 0):
         target = _next_regular_session(now.date())
         return target, datetime.combine(target, day_time(7, 0), IST), "EVENING"
-    if day_time(7, 0) <= now.time() < day_time(9, 15):
+    # The morning fallback prepares today's trading session.  On weekends and
+    # exchange holidays there is no new session to prepare; current_day() would
+    # point back at the previous session, which must not be reset again.
+    if (day_time(7, 0) <= now.time() < day_time(9, 15)
+            and is_regular_session(now.date())):
         target = current_day()
         return target, datetime.combine(target, day_time(7, 0), IST), "MORNING_FALLBACK"
     return None
+
+
+def _secure_text_equals(left: str, right: str) -> bool:
+    """Constant-time text comparison that is safe for non-ASCII input."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    return hmac.compare_digest(left.encode("utf-8", "surrogatepass"),
+                               right.encode("utf-8", "surrogatepass"))
 
 
 def _mapping_complete(selection, mapping) -> bool:
@@ -138,39 +161,54 @@ def ensure_runtime_components() -> bool:
     global execution_runtime, session_coordinator, order_update_supervisor
     if dhan is None or ledger is None:
         return False
-    if execution_runtime is not None and session_coordinator is not None:
+    if execution_runtime is None:
+        execution_runtime = DhanExecutionRuntime(broker=dhan, store=ledger,
+            readiness=runtime_readiness, settings=runtime_settings, async_orders=True)
+    if session_coordinator is None:
+        session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
+            on_tick_callback=_runtime_tick,
+            on_opening_range_callback=_runtime_opening_range)
+    if order_update_supervisor is None:
+        supervisor = OrderUpdateSupervisor(
+            dhan.client_id, dhan.feed_token, _on_order_update, _on_order_update_state)
+        supervisor.start()
+        order_update_supervisor = supervisor
+    try:
+        saved = ledger.session(current_day())
+    except Exception as exc:
+        log_event(logger, logging.ERROR, "dhan.startup", stage="session_restore_read",
+                  error=exc, retry_count=0, final_outcome="RESTORE_READ_FAILED")
         return True
-    execution_runtime = DhanExecutionRuntime(broker=dhan, store=ledger,
-        readiness=runtime_readiness, settings=runtime_settings, async_orders=True)
-    session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
-        on_tick_callback=_runtime_tick,
-        on_opening_range_callback=_runtime_opening_range)
-    order_update_supervisor = OrderUpdateSupervisor(
-        dhan.client_id, dhan.feed_token, _on_order_update, _on_order_update_state)
-    order_update_supervisor.start()
-    saved = ledger.session(current_day())
     if saved.get("locked") and saved.get("mapping"):
         try:
-            execution_runtime.load_session(current_day(), saved["selection"],
-                saved["mapping"], ledger.opening_ranges(current_day()))
-            session_coordinator.configure(current_day(), saved["selection"], saved["mapping"])
-        except Exception:
+            day = current_day()
+            selection = saved.get("selection") or []
+            mapping = saved["mapping"]
+            execution_runtime.load_session(day, selection, mapping,
+                                           ledger.opening_ranges(day))
+            session_coordinator.configure(day, selection, mapping)
+        except Exception as exc:
             # The service remains available; the next mapping refresh can retry.
-            pass
+            log_event(logger, logging.ERROR, "dhan.startup", stage="session_restore",
+                      error=exc, retry_count=0, final_outcome="RESTORE_FAILED")
     return True
 
 
 def _on_order_update_state(state: str) -> None:
     global order_update_state
     order_update_state = state
+    log_event(logger, logging.INFO, "dhan.order_update.state", stage="order_update_state",
+              retry_count=0, final_outcome=state)
     # Reconcile once after connection/reconnection to recover updates that may
     # have arrived while the socket was unavailable. Normal order changes are
     # handled directly by the Order Update callback below.
     if state == "CONNECTED":
         try:
             reconcile_broker_books()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.order_update.state",
+                      stage="order_update_reconcile", error=exc, retry_count=0,
+                      final_outcome="RECONCILE_FAILED")
 
 
 def _on_order_update(payload: dict) -> None:
@@ -180,12 +218,23 @@ def _on_order_update(payload: dict) -> None:
     data = payload.get("Data") if isinstance(payload, dict) else None
     status = str(data.get("status") or data.get("Status") or
                  data.get("orderStatus") or data.get("OrderStatus") or "").upper() if isinstance(data, dict) else ""
+    symbol_hint = None
+    if isinstance(data, dict):
+        symbol_hint = (data.get("tradingSymbol") or data.get("TradingSymbol")
+                       or data.get("symbol") or data.get("securityId")
+                       or data.get("SecurityId") or data.get("orderNo")
+                       or data.get("OrderNo"))
     recorder = getattr(ledger, "record_order_update", None)
     if recorder:
         try:
             recorder(current_day(), payload)
-        except Exception:
-            pass
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.order_update", symbol=symbol_hint,
+                      stage="order_update_persist", error=exc, retry_count=0,
+                      final_outcome="PERSIST_FAILED", order_status=status or "UNKNOWN")
+    log_event(logger, logging.INFO, "dhan.order_update", symbol=symbol_hint,
+              stage="order_update_received", retry_count=0,
+              final_outcome=status or "EMPTY_STATUS")
     # A TRADED event is the trigger to fetch the authoritative position book.
     # Dhan can also emit an order_alert with incomplete Data around exit and
     # trigger transitions; never discard that signal because it may be the
@@ -193,14 +242,17 @@ def _on_order_update(payload: dict) -> None:
     if status == "TRADED":
         try:
             reconcile_broker_books()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.order_update", symbol=symbol_hint,
+                      stage="order_update_reconcile", error=exc, retry_count=0,
+                      final_outcome="RECONCILE_FAILED")
 
 
 def auto_login_worker() -> None:
     """Renew Dhan authentication on startup, daily, and before token expiry."""
     global dhan
     next_run = time.monotonic()
+    needs_components = False
     while not stop_auth.is_set():
         delay = max(0.0, next_run - time.monotonic())
         if stop_auth.wait(delay):
@@ -208,10 +260,27 @@ def auto_login_worker() -> None:
         if dhan is None:
             try:
                 dhan = DhanApi.from_environment()
-                ensure_runtime_components()
             except ValueError:
                 auth_state.update(state="NEEDS_SETUP", error="Dhan credentials are not configured")
                 next_run = time.monotonic() + 60
+                continue
+            except Exception as exc:
+                auth_state.update(state="FAILED", error=type(exc).__name__)
+                log_event(logger, logging.ERROR, "dhan.auth", stage="auth_setup",
+                          error=exc, retry_count=0, final_outcome="SETUP_FAILED")
+                next_run = time.monotonic() + 60
+                continue
+            needs_components = True
+        if needs_components:
+            try:
+                ensure_runtime_components()
+                needs_components = False
+            except Exception as exc:
+                # A transient component/database failure must not kill the
+                # login worker; retry on a bounded schedule.
+                log_event(logger, logging.ERROR, "dhan.runtime", stage="runtime_components",
+                          error=exc, retry_count=0, final_outcome="SETUP_FAILED")
+                next_run = time.monotonic() + 30
                 continue
         auth_state.update(state="AUTHENTICATING", error=None)
         try:
@@ -219,9 +288,13 @@ def auto_login_worker() -> None:
             auth_state.update(state="AUTHENTICATED", last_success=datetime.now(IST).isoformat(), error=None)
             target = _next_login_time(datetime.now(IST))
             next_run = time.monotonic() + max(60.0, (target - datetime.now(IST)).total_seconds())
+            log_event(logger, logging.INFO, "dhan.auth", stage="auth_login",
+                      retry_count=0, final_outcome="AUTHENTICATED")
         except Exception as exc:
             # Keep provider response bodies and credential material out of logs/UI.
             auth_state.update(state="FAILED", error=type(exc).__name__)
+            log_event(logger, logging.WARNING, "dhan.auth", stage="auth_login",
+                      error=exc, retry_count=0, final_outcome="FAILED")
             next_run = time.monotonic() + 300
 
 
@@ -246,6 +319,7 @@ def runtime_readiness() -> dict[str, bool]:
         current = {}
     selection = current.get("selection") or []
     mapping = current.get("mapping") or {}
+    mapping_complete = _mapping_complete(selection, mapping)
     try:
         ledger_ok = bool(ledger and ledger.read_control() is not None)
     except Exception:
@@ -256,10 +330,13 @@ def runtime_readiness() -> dict[str, bool]:
         live_switch = False
     opening_ranges = getattr(ledger, "opening_ranges", None)
     try:
-        ranges = opening_ranges(day) if ledger and mapping and opening_ranges else {}
+        ranges = opening_ranges(day) if ledger and mapping_complete and opening_ranges else {}
     except Exception:
         ranges = {}
-    feed_snapshot = session_coordinator.snapshot() if session_coordinator else {}
+    try:
+        feed_snapshot = session_coordinator.snapshot() if session_coordinator else {}
+    except Exception:
+        feed_snapshot = {}
     feed_age = feed_snapshot.get("last_tick_age_seconds")
     now_minutes = datetime.now(IST).hour * 60 + datetime.now(IST).minute
     in_entry_window = 9 * 60 + 16 <= now_minutes < 9 * 60 + 30
@@ -268,8 +345,8 @@ def runtime_readiness() -> dict[str, bool]:
     return {
         "dhan_authenticated": bool(dhan and dhan.authenticated),
         "ledger_healthy": ledger_ok,
-        "mapping_fresh": bool(current.get("locked") and mapping),
-        "opening_candle_complete": bool(mapping and
+        "mapping_fresh": bool(current.get("locked") and mapping_complete),
+        "opening_candle_complete": bool(mapping_complete and
                                          all(symbol in ranges for symbol in mapping)),
         "market_feed_fresh": feed_ok,
         "market_window": in_entry_window,
@@ -285,14 +362,22 @@ def _runtime_tick(tick) -> None:
     if execution_runtime is not None:
         try:
             execution_runtime.on_tick(tick)
-        except Exception:
+        except Exception as exc:
             # A bad tick must not kill the websocket callback thread.
-            pass
+            log_event(logger, logging.ERROR, "dhan.tick",
+                      symbol=getattr(tick, "security_id", "-"),
+                      stage="runtime_tick", error=exc, retry_count=0,
+                      final_outcome="ISOLATED")
 
 
 def _runtime_opening_range(symbol: str, candle: dict) -> None:
     if execution_runtime is not None:
-        execution_runtime.set_opening_range(symbol, candle)
+        try:
+            execution_runtime.set_opening_range(symbol, candle)
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "dhan.opening_candle", symbol=symbol,
+                      stage="opening_range_apply", error=exc, retry_count=0,
+                      final_outcome="ISOLATED")
 
 
 def _book_rows(value):
@@ -334,14 +419,20 @@ def reconcile_broker_books() -> None:
         books=dhan.account_books()
     except Exception as exc:
         last_broker_books_error = type(exc).__name__
+        log_event(logger, logging.WARNING, "dhan.reconcile", stage="broker_books_fetch",
+                  error=exc, retry_count=0, final_outcome="FETCH_FAILED")
         raise
     if not isinstance(books, dict):
         last_broker_books_error = "MalformedBooks"
+        log_event(logger, logging.WARNING, "dhan.reconcile", stage="broker_books_validate",
+                  error="MalformedBooks", retry_count=0, final_outcome="MALFORMED_BOOKS")
         return
     try:
         ledger.save_broker_books(day,books)
     except Exception as exc:
         last_broker_books_error = type(exc).__name__
+        log_event(logger, logging.WARNING, "dhan.reconcile", stage="broker_books_persist",
+                  error=exc, retry_count=0, final_outcome="PERSIST_FAILED")
         raise
     refresh_positions = getattr(execution_runtime, "refresh_positions", None)
     if refresh_positions:
@@ -350,6 +441,8 @@ def reconcile_broker_books() -> None:
     positions=_book_rows(books.get("positions"))
     if orders is None or positions is None:
         last_broker_books_error = "MalformedBooks"
+        log_event(logger, logging.WARNING, "dhan.reconcile", stage="broker_books_validate",
+                  error="MalformedBooks", retry_count=0, final_outcome="MALFORMED_BOOKS")
         return
     last_broker_books_monotonic = time.monotonic()
     last_broker_books_error = None
@@ -423,14 +516,84 @@ def reconcile_broker_books() -> None:
                 opening_high=Decimal(str(opening["high"])),opening_low=Decimal(str(opening["low"])),
                 intent_status=fill_status,
                 intent_detail={"target_quantity": target_quantity})
-        except Exception:
+        except Exception as exc:
             # One malformed/rejected symbol must not block other symbols.
+            log_event(logger, logging.WARNING, "dhan.reconcile",
+                      symbol=intent.get("symbol") if isinstance(intent, dict) else None,
+                      stage="reconcile_intent", error=exc, retry_count=0,
+                      final_outcome="INTENT_ISOLATED")
             continue
     # Refresh after fills and closes so the in-memory hot position state does
     # not retain a position that the broker books already removed.
     refresh_positions = getattr(execution_runtime, "refresh_positions", None)
     if refresh_positions:
         refresh_positions()
+
+
+def _clear_runtime_for_reset(target: date, phase: str) -> bool:
+    """Clear feed/runtime state once for a reset target; never raises."""
+    cleared = True
+    if session_coordinator:
+        try:
+            session_coordinator.clear_selection()
+        except Exception as exc:
+            cleared = False
+            log_event(logger, logging.ERROR, "dhan.maintenance",
+                      stage="scheduled_reset_clear_feed", error=exc, retry_count=0,
+                      final_outcome="CLEAR_FAILED", target=target.isoformat(), phase=phase)
+    if execution_runtime:
+        try:
+            execution_runtime.reset_session(target)
+        except Exception as exc:
+            cleared = False
+            log_event(logger, logging.ERROR, "dhan.maintenance",
+                      stage="scheduled_reset_clear_runtime", error=exc, retry_count=0,
+                      final_outcome="CLEAR_FAILED", target=target.isoformat(), phase=phase)
+    return cleared
+
+
+def _process_scheduled_reset(now: datetime | None = None,
+                             today: date | None = None) -> str | None:
+    """Process one scheduled-reset tick; idempotent and safe to call directly."""
+    if ledger is None:
+        return None
+    moment = (now or datetime.now(IST)).astimezone(IST)
+    target_info = scheduled_reset_target(moment)
+    if target_info is None:
+        return None
+    target, reset_at, phase = target_info
+    try:
+        outcome = ledger.scheduled_reset_selection(target, reset_at)
+    except Exception as exc:
+        # The maintenance loop keeps running; a transient database or live
+        # switch problem is retried on the next throttled tick.
+        log_event(logger, logging.WARNING, "dhan.maintenance",
+                  stage="scheduled_reset", error=exc, retry_count=0,
+                  final_outcome="RESET_FAILED_RETRY", target=target.isoformat(),
+                  phase=phase)
+        return None
+    current = today or current_day()
+    final_outcome = outcome
+    if target == current and outcome in {"RESET", "ALREADY_RESET"}:
+        with cleared_reset_targets_lock:
+            already_cleared = target in cleared_reset_targets
+        if already_cleared:
+            final_outcome = "ALREADY_CLEARED_IN_MEMORY"
+        elif _clear_runtime_for_reset(target, phase):
+            with cleared_reset_targets_lock:
+                cleared_reset_targets.add(target)
+                cutoff = target - timedelta(days=7)
+                cleared_reset_targets.difference_update(
+                    {day for day in cleared_reset_targets if day < cutoff})
+            final_outcome = "RESET_AND_CLEARED"
+        else:
+            final_outcome = "RESET_CLEAR_FAILED_RETRY"
+    log_event(logger, logging.INFO if outcome in
+              {"RESET", "ALREADY_RESET", "SKIPPED_NEWER_SELECTION"} else logging.WARNING,
+              "dhan.maintenance", stage="scheduled_reset", retry_count=0,
+              final_outcome=final_outcome, ledger_outcome=outcome,
+              target=target.isoformat(), phase=phase)
+    return outcome
 
 
 def scheduled_session_maintenance() -> None:
@@ -440,7 +603,8 @@ def scheduled_session_maintenance() -> None:
     while not stop_maintenance.wait(1.0):
         if ledger is None:
             continue
-        target_info = scheduled_reset_target(datetime.now(IST))
+        now = datetime.now(IST)
+        target_info = scheduled_reset_target(now)
         if target_info is None:
             continue
         target, reset_at, phase = target_info
@@ -449,16 +613,7 @@ def scheduled_session_maintenance() -> None:
             continue
         last_key = key
         last_attempt_at = time.monotonic()
-        try:
-            outcome = ledger.scheduled_reset_selection(target, reset_at)
-            if outcome == "RESET" and target == current_day():
-                if session_coordinator:
-                    session_coordinator.clear_selection()
-                if execution_runtime:
-                    execution_runtime.reset_session(target)
-        except Exception:
-            # A transient DB/live-switch problem is retried on the next minute.
-            continue
+        _process_scheduled_reset(now)
 
 
 def runtime_worker() -> None:
@@ -469,8 +624,9 @@ def runtime_worker() -> None:
             continue
         try:
             execution_runtime.on_timer()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "dhan.timer", stage="eod_timer",
+                      error=exc, retry_count=0, final_outcome="ISOLATED")
         # The order WebSocket is authoritative during normal operation.  If
         # it is disconnected, periodically recover missed order/fill/position
         # transitions from the broker books.  This is deliberately not a
@@ -479,8 +635,10 @@ def runtime_worker() -> None:
             try:
                 last_book_recovery_poll = time.monotonic()
                 reconcile_broker_books()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_event(logger, logging.WARNING, "dhan.reconcile",
+                          stage="book_recovery", error=exc, retry_count=0,
+                          final_outcome="RECONCILE_FAILED")
         # If the WebSocket is unavailable, protect existing positions with a
         # throttled batched REST LTP snapshot. This is an exit/stop fallback;
         # it is never used to authorize a new entry.
@@ -496,8 +654,10 @@ def runtime_worker() -> None:
                         stamp = datetime.now(ZoneInfo("UTC"))
                         for security_id, price in dhan.ltp(ids).items():
                             _runtime_tick(Tick(security_id, price, stamp, 0, stamp))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_event(logger, logging.WARNING, "dhan.market_feed",
+                              stage="rest_ltp_fallback", error=exc, retry_count=0,
+                              final_outcome="FALLBACK_FAILED")
 
 
 def startup() -> None:
@@ -514,6 +674,10 @@ def startup() -> None:
         raise RuntimeError("LIVE_DATABASE_URL is required; in-memory trading state is disabled")
     ledger = PostgresLedger(database_url)
     ledger.initialize()
+    with cleared_reset_targets_lock:
+        cleared_reset_targets.clear()
+    with login_attempts_lock:
+        login_attempts.clear()
     stop_auth.clear()
     stop_maintenance.clear()
     try:
@@ -587,7 +751,8 @@ def require_login(request: Request) -> None:
 
 def require_origin(origin: str | None = Header(default=None)) -> None:
     allowed = os.environ.get("DASHBOARD_PUBLIC_ORIGIN", "").rstrip("/")
-    if not allowed or not origin or not hmac.compare_digest(origin.rstrip("/"), allowed):
+    if (not allowed or not origin
+            or not _secure_text_equals(origin.rstrip("/"), allowed)):
         raise HTTPException(403, "Request origin is not allowed")
 
 
@@ -629,8 +794,12 @@ def ready():
     checks = {"ledger": ledger is not None, "universe_loaded": bool(load_universe()),
               "execution_runtime": execution_runtime is not None,
               **runtime_checks}
+    try:
+        live_switch = False if ledger is None else ledger.read_control()
+    except Exception:
+        live_switch = False
     return {"ready": all(checks.values()), "checks": checks,
-            "live_switch": False if ledger is None else ledger.read_control()}
+            "live_switch": live_switch}
 
 
 @app.get("/login")
@@ -648,19 +817,55 @@ def login(body: LoginBody, request: Request, response: Response,
           origin: str | None = Header(default=None)):
     require_origin(origin)
     client_key = request.client.host if request.client else "unknown"
-    expected = os.environ.get("DASHBOARD_PASSWORD", "")
-    if not expected or not hmac.compare_digest(body.password, expected):
-        now = time.monotonic()
-        with login_attempts_lock:
-            attempts = [at for at in login_attempts.get(client_key, []) if now - at < 900]
-            attempts.append(now)
-            login_attempts[client_key] = attempts
-            if len(attempts) >= 5:
-                raise HTTPException(429, "Too many sign-in attempts")
-        raise HTTPException(401, "Sign in failed")
+    now = time.monotonic()
+    attempts_count = 0
     with login_attempts_lock:
-        login_attempts.pop(client_key, None)
-    response.set_cookie("dhan_desk_session", issue_session(_secret()), httponly=True,
+        if len(login_attempts) > 10000:
+            for key in list(login_attempts):
+                if not [at for at in login_attempts.get(key, [])
+                        if now - at < LOGIN_WINDOW_SECONDS]:
+                    login_attempts.pop(key, None)
+        recent = [at for at in login_attempts.get(client_key, [])
+                  if now - at < LOGIN_WINDOW_SECONDS]
+        if recent:
+            login_attempts[client_key] = recent
+        else:
+            login_attempts.pop(client_key, None)
+        rate_limited = len(recent) >= LOGIN_MAX_FAILURES
+        authenticated = False
+        if not rate_limited:
+            expected = os.environ.get("DASHBOARD_PASSWORD", "")
+            authenticated = bool(expected) and _secure_text_equals(body.password, expected)
+            if authenticated:
+                login_attempts.pop(client_key, None)
+            else:
+                recent.append(now)
+                login_attempts[client_key] = recent
+                attempts_count = len(recent)
+    if rate_limited:
+        # Enforce the limit before password verification so a throttled
+        # client cannot keep testing passwords.
+        log_event(logger, logging.WARNING, "dhan.auth", symbol=client_key,
+                  stage="dashboard_login", error="RateLimited",
+                  retry_count=len(recent), final_outcome="RATE_LIMITED")
+        raise HTTPException(429, "Too many sign-in attempts")
+    if not authenticated:
+        log_event(logger, logging.WARNING, "dhan.auth", symbol=client_key,
+                  stage="dashboard_login", error="InvalidCredentials",
+                  retry_count=attempts_count, final_outcome="DENIED")
+        if attempts_count >= LOGIN_MAX_FAILURES:
+            raise HTTPException(429, "Too many sign-in attempts")
+        raise HTTPException(401, "Sign in failed")
+    try:
+        secret = _secret()
+    except HTTPException:
+        log_event(logger, logging.ERROR, "dhan.auth", symbol=client_key,
+                  stage="dashboard_login", error="SessionSecretMissing",
+                  retry_count=0, final_outcome="NOT_CONFIGURED")
+        raise
+    log_event(logger, logging.INFO, "dhan.auth", symbol=client_key,
+              stage="dashboard_login", retry_count=0, final_outcome="AUTHENTICATED")
+    response.set_cookie("dhan_desk_session", issue_session(secret), httponly=True,
                         secure=os.environ.get("DASHBOARD_COOKIE_SECURE", "true").lower() == "true",
                         samesite="strict", max_age=12 * 60 * 60, path="/")
     return {"authenticated": True}
@@ -677,18 +882,19 @@ def state():
     db = _ledger()
     day = current_day()
     current = db.session(day)
+    readiness = runtime_readiness() if ledger else {}
     return {"session_date": day.isoformat(), "server_time": datetime.now(IST).isoformat(),
             "selection": current, "settings": db.settings(),
             "live_switch": db.read_control(), "dhan_auth": dict(auth_state),
             "universe_count": len(load_universe()),
-            "mapping_ready":bool(current.get("mapping")),
+            "mapping_ready": _mapping_complete(current.get("selection"), current.get("mapping")),
             "market_feed": {**({"state":"NOT_CONFIGURED"} if session_coordinator is None else session_coordinator.snapshot()),
                             "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15–15:00 IST",
                             "opening_range_after":"09:16 IST"},
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
-            "readiness": runtime_readiness() if ledger else {},
-            "ready": bool(execution_runtime and runtime_readiness().get("dhan_authenticated") and
-                          runtime_readiness().get("mapping_fresh"))}
+            "readiness": readiness,
+            "ready": bool(execution_runtime and readiness.get("dhan_authenticated") and
+                          readiness.get("mapping_fresh"))}
 
 
 @app.post("/api/csv/lock", dependencies=[Depends(require_login), Depends(require_origin)])
@@ -709,6 +915,7 @@ async def lock_csv(request: Request):
     db.save_selection(current_day(), selection, digest)
     mapped=False
     mapping_error=None
+    mapping_errors={}
     try:
         mapping, mapping_errors = instrument_master.resolve_partial(
             {x["symbol"] for x in selection}, load_universe())
@@ -720,14 +927,20 @@ async def lock_csv(request: Request):
         if execution_runtime:
             execution_runtime.load_session(current_day(),selection,payload,
                 db.opening_ranges(current_day()))
-        if session_coordinator:
+        if session_coordinator and payload:
             session_coordinator.configure(current_day(),selection,payload)
-        mapped=bool(mapping)
+        mapped=_mapping_complete(selection, payload)
     except Exception as exc:
         mapping_error=type(exc).__name__
+        log_event(logger, logging.WARNING, "dhan.mapping", stage="csv_lock_mapping",
+                  error=exc, retry_count=0, final_outcome="MAPPING_FAILED")
+    if mapping_errors:
+        log_event(logger, logging.WARNING, "dhan.mapping", stage="csv_lock_mapping",
+                  error="PartialMapping", retry_count=0, final_outcome="PARTIAL_MAPPING",
+                  failed_symbols=len(mapping_errors))
     return {"locked": True, "sha256": digest, "selection": selection,
             "mapping_ready":mapped,"mapping_error":mapping_error,
-            "mapping_errors": mapping_errors if 'mapping_errors' in locals() else {}}
+            "mapping_errors": mapping_errors}
 
 
 @app.post("/api/csv/unlock", dependencies=[Depends(require_login), Depends(require_origin)])
@@ -738,9 +951,15 @@ def unlock_csv():
         if changed and session_coordinator:
             session_coordinator.clear_selection()
     except ValueError as exc:
+        log_event(logger, logging.WARNING, "dhan.session", stage="csv_unlock",
+                  error=exc, retry_count=0, final_outcome="BLOCKED")
         raise HTTPException(409,str(exc)) from None
     except Exception as exc:
+        log_event(logger, logging.ERROR, "dhan.session", stage="csv_unlock",
+                  error=exc, retry_count=0, final_outcome="FAILED")
         raise HTTPException(503,"Could not safely stop the Dhan feed: "+type(exc).__name__) from None
+    log_event(logger, logging.INFO, "dhan.session", stage="csv_unlock",
+              retry_count=0, final_outcome="UNLOCKED" if changed else "NO_CHANGE")
     return {"unlocked":True,"changed":changed,
             "feed_state":"NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
 
@@ -753,9 +972,15 @@ def reset_csv():
         if changed and session_coordinator:
             session_coordinator.clear_selection()
     except ValueError as exc:
+        log_event(logger, logging.WARNING, "dhan.session", stage="csv_reset",
+                  error=exc, retry_count=0, final_outcome="BLOCKED")
         raise HTTPException(409,str(exc)) from None
     except Exception as exc:
+        log_event(logger, logging.ERROR, "dhan.session", stage="csv_reset",
+                  error=exc, retry_count=0, final_outcome="FAILED")
         raise HTTPException(503,"Could not safely stop the Dhan feed: "+type(exc).__name__) from None
+    log_event(logger, logging.INFO, "dhan.session", stage="csv_reset",
+              retry_count=0, final_outcome="RESET" if changed else "NO_CHANGE")
     return {"reset":True,"changed":changed,
             "feed_state":"NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
 
@@ -777,11 +1002,18 @@ def refresh_mapping():
         if execution_runtime:
             execution_runtime.load_session(current_day(),current["selection"],payload,
                 db.opening_ranges(current_day()))
-        if session_coordinator:
+        if session_coordinator and payload:
             session_coordinator.configure(current_day(),current["selection"],payload)
     except Exception as exc:
+        log_event(logger, logging.ERROR, "dhan.mapping", stage="mapping_refresh",
+                  error=exc, retry_count=0, final_outcome="FAILED")
         raise HTTPException(503,"Dhan mapping refresh failed: "+type(exc).__name__) from None
-    return {"mapping_ready":bool(mapping),"mapping":payload,"mapping_errors":mapping_errors,
+    if mapping_errors:
+        log_event(logger, logging.WARNING, "dhan.mapping", stage="mapping_refresh",
+                  error="PartialMapping", retry_count=0, final_outcome="PARTIAL_MAPPING",
+                  failed_symbols=len(mapping_errors))
+    return {"mapping_ready":_mapping_complete(current["selection"], payload),
+            "mapping":payload,"mapping_errors":mapping_errors,
             "mapping_sha256":digest,
             "feed_state":"NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
 
@@ -823,6 +1055,10 @@ def put_live_control(body: SwitchBody):
         if not all(checks.get(key) is True for key in required):
             raise HTTPException(409, "Dhan, ledger, and exact session mapping must be ready")
         _ledger().set_control(True)
+        log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
+                  retry_count=0, final_outcome="ENABLED")
         return {"live_switch": True, "readiness": runtime_readiness()}
     _ledger().set_control(False)
+    log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
+              retry_count=0, final_outcome="DISABLED")
     return {"live_switch": False}

@@ -1,18 +1,30 @@
 """Connect mapped stocks pre-open, then persist the completed opening bar and ticks."""
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.feed_supervisor import FeedSupervisor
+from dhan_desk_v2.observability import log_event
 from dhan_desk_v2.opening_range import extract_opening_range
 from dhan_desk_v2.nse_calendar import is_regular_session
 
 IST=ZoneInfo("Asia/Kolkata")
+logger=logging.getLogger(__name__)
+MAX_TICK_FUTURE_SKEW_SECONDS=5.0
+
+
+def _configured_stale_seconds() -> float:
+    try:
+        configured=float(os.environ.get("DHAN_STALE_TICK_SECONDS","90"))
+    except ValueError:
+        configured=90.0
+    return max(1.0,min(3600.0,configured))
 
 
 class DhanSessionCoordinator:
@@ -34,6 +46,9 @@ class DhanSessionCoordinator:
         self._mapping_by_id:dict[str,str]={}
         self._accept_ticks=False
         self._last_tick_at:datetime|None=None
+        self._stale_tick_seconds=_configured_stale_seconds()
+        self.stale_ticks=0
+        self.callback_errors=0
         # Dhan's configured data budget is five requests per second for this
         # workflow: five parallel symbols, then the next batch one second
         # later. Failed symbols stay in the queue and retry independently.
@@ -62,10 +77,26 @@ class DhanSessionCoordinator:
         return ThreadPoolExecutor(max_workers=5,
                                   thread_name_prefix="dhan-v2-candle")
 
+    @staticmethod
+    def _validated_mapping_by_id(mapping: dict[str, dict]) -> dict[str, str]:
+        by_id: dict[str, str] = {}
+        for symbol, row in mapping.items():
+            if not isinstance(row, dict):
+                raise ValueError(f"Malformed Dhan mapping for {symbol}")
+            security_id = str(row.get("security_id", "")).strip()
+            if not security_id.isdecimal() or int(security_id) <= 0:
+                raise ValueError(f"Invalid Dhan security_id for {symbol}")
+            if security_id in by_id and by_id[security_id] != symbol:
+                raise ValueError(
+                    f"Duplicate Dhan security_id {security_id} mapped to {by_id[security_id]} and {symbol}")
+            by_id[security_id] = symbol
+        return by_id
+
     def configure(self, session_date:date, selection:list[dict], mapping:dict[str,dict]) -> None:
         selected = {x["symbol"] for x in selection}
         if not selection or not mapping or not set(mapping) <= selected:
             raise ValueError("At least one exact Dhan mapping is required before feed subscription")
+        validated_by_id = self._validated_mapping_by_id(mapping)
         with self._guard:
             previous=(self._session_date,self._selection,self._mapping,self._accept_ticks)
             self._accept_ticks=False
@@ -95,7 +126,7 @@ class DhanSessionCoordinator:
             self._session_date=session_date
             self._selection=[dict(x) for x in selection]
             self._mapping={k:dict(v) for k,v in mapping.items()}
-            self._mapping_by_id={str(row["security_id"]):symbol for symbol,row in mapping.items()}
+            self._mapping_by_id=validated_by_id
             self._accept_ticks=True
         if not self._candle_thread or not self._candle_thread.is_alive():
             self._stop.clear()
@@ -116,21 +147,61 @@ class DhanSessionCoordinator:
             accepting=self._accept_ticks
         if day is None or not accepting:
             return
-        exchange_at=tick.exchange_time.astimezone(IST)
+        raw_security_id=getattr(tick,"security_id",None)
+        try:
+            exchange_time=tick.exchange_time
+            if not isinstance(exchange_time, datetime):
+                raise TypeError("Tick exchange_time must be a datetime")
+            exchange_at=(exchange_time.astimezone(IST) if exchange_time.tzinfo
+                         else exchange_time.replace(tzinfo=timezone.utc).astimezone(IST))
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.tick",
+                      symbol="-", stage="tick_validate",
+                      error=exc, retry_count=0, final_outcome="IGNORED_INVALID_TIMESTAMP")
+            return
         if (exchange_at.date()!=day or not is_regular_session(exchange_at.date()) or
                 not time(9,15)<=exchange_at.time()<time(15,0)):
             return
-        symbol=self._mapping_by_id.get(tick.security_id)
-        if symbol is None or tick.received_at is None:
+        symbol=self._mapping_by_id.get(str(raw_security_id))
+        if symbol is None or getattr(tick,"received_at",None) is None:
+            return
+        try:
+            received_at=tick.received_at
+            if not isinstance(received_at, datetime):
+                raise TypeError("Tick received_at must be a datetime")
+            received=(received_at.astimezone(timezone.utc)
+                      if received_at.tzinfo else
+                      received_at.replace(tzinfo=timezone.utc))
+            now_utc=self.clock().astimezone(timezone.utc)
+            age=(now_utc-received).total_seconds()
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.tick", symbol=symbol,
+                      stage="tick_validate", error=exc, retry_count=0,
+                      final_outcome="IGNORED_INVALID_TIMESTAMP")
+            return
+        if age>self._stale_tick_seconds or age < -MAX_TICK_FUTURE_SKEW_SECONDS:
+            with self._guard:
+                self.stale_ticks+=1
+            log_event(logger, logging.WARNING, "dhan.tick", symbol=symbol,
+                      stage="tick_stale", error="StaleTick", retry_count=0,
+                      final_outcome="IGNORED_STALE", age_seconds=round(age,3))
             return
         with self._guard:
-            self._last_tick_at=tick.received_at
+            self._last_tick_at=received
         if self.on_tick_callback:
-            self.on_tick_callback(tick)
+            try:
+                self.on_tick_callback(tick)
+            except Exception as exc:
+                with self._guard:
+                    self.callback_errors+=1
+                log_event(logger, logging.WARNING, "dhan.tick", symbol=symbol,
+                          stage="tick_callback", error=exc, retry_count=0,
+                          final_outcome="CALLBACK_ISOLATED")
 
     def _opening_candle_loop(self,stop:threading.Event,day:date) -> None:
         attempted:set[str]=set()
         retry_queue:list[str]=[]
+        attempts:dict[str,int]={}
         while not stop.is_set():
             now=self.clock().astimezone(IST)
             if now.date()!=day or now.time()>=time(9,30):
@@ -140,9 +211,14 @@ class DhanSessionCoordinator:
                     mapping=dict(self._mapping)
                 try:
                     existing=self.ledger.opening_ranges(day)
-                except Exception:
+                except Exception as exc:
                     existing={}
+                    log_event(logger, logging.WARNING, "dhan.opening_candle",
+                              stage="opening_candle_ledger", error=exc, retry_count=0,
+                              final_outcome="EXISTING_LOOKUP_FAILED")
                 pending={symbol:row for symbol,row in mapping.items() if symbol not in existing}
+                # Drop retry items that were resolved elsewhere or are no longer mapped.
+                retry_queue=[symbol for symbol in retry_queue if symbol in pending and symbol not in existing]
                 if not pending and not retry_queue:
                     return
                 fresh=[symbol for symbol in pending if symbol not in attempted]
@@ -159,23 +235,45 @@ class DhanSessionCoordinator:
                     # in any batch.
                     batch=[(symbol,pending[symbol]) for symbol in batch_symbols]
                     failed=[]
+                    for symbol in batch_symbols:
+                        attempts[symbol]=attempts.get(symbol,0)+1
                     futures={self._candle_pool.submit(self._fetch_opening_candle, stop, day, symbol, row): symbol
                              for symbol,row in batch}
                     for future in as_completed(futures):
                         symbol=futures[future]
+                        retry_count=attempts.get(symbol,1)
                         try:
                             result=future.result()
-                            if result is None or stop.is_set():
-                                continue
-                            security_id,candle=result
-                            self.ledger.save_opening_range(day,symbol,security_id,candle)
-                            if self.on_opening_range_callback:
-                                self.on_opening_range_callback(symbol,candle)
-                        except Exception:
+                        except Exception as exc:
                             failed.append(symbol)
-                            # Retry this symbol after the fresh universe
-                            # batches; another symbol never blocks it.
+                            log_event(logger, logging.WARNING, "dhan.opening_candle",
+                                      symbol=symbol, stage="opening_candle_fetch",
+                                      error=exc, retry_count=retry_count,
+                                      final_outcome="RETRY_QUEUED")
                             continue
+                        if result is None or stop.is_set():
+                            continue
+                        security_id,candle=result
+                        try:
+                            self.ledger.save_opening_range(day,symbol,security_id,candle)
+                        except Exception as exc:
+                            failed.append(symbol)
+                            log_event(logger, logging.WARNING, "dhan.opening_candle",
+                                      symbol=symbol, stage="opening_candle_persist",
+                                      error=exc, retry_count=retry_count,
+                                      final_outcome="RETRY_QUEUED")
+                            continue
+                        if self.on_opening_range_callback:
+                            try:
+                                self.on_opening_range_callback(symbol,candle)
+                            except Exception as exc:
+                                log_event(logger, logging.WARNING, "dhan.opening_candle",
+                                          symbol=symbol, stage="opening_candle_callback",
+                                          error=exc, retry_count=retry_count,
+                                          final_outcome="CALLBACK_ISOLATED")
+                        log_event(logger, logging.INFO, "dhan.opening_candle",
+                                  symbol=symbol, stage="opening_candle_fetch",
+                                  retry_count=retry_count, final_outcome="SAVED")
                     attempted.update(batch_symbols)
                     for symbol in failed:
                         if symbol not in retry_queue:
@@ -205,19 +303,29 @@ class DhanSessionCoordinator:
             day=self._session_date
             mapping=dict(self._mapping)
             last_tick=self._last_tick_at
-        now=datetime.now(IST)
-        age=None if last_tick is None else max(0.0,(now.astimezone(ZoneInfo("UTC"))-last_tick).total_seconds())
+        now=datetime.now(IST).astimezone(ZoneInfo("UTC"))
+        age=None
+        if last_tick is not None:
+            try:
+                tick_at=(last_tick.astimezone(ZoneInfo("UTC")) if last_tick.tzinfo
+                         else last_tick.replace(tzinfo=ZoneInfo("UTC")))
+                age=max(0.0,(now-tick_at).total_seconds())
+            except Exception:
+                age=None
         return {"state":self.feed_state,"subscribed_symbols":len(mapping),
                 "mapped_at":None if day is None else day.isoformat(),
-                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15-15:00 IST",
+                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15–15:00 IST",
                 "opening_candle_ready_after":"09:16 IST","last_tick":None if last_tick is None else last_tick.isoformat(),
-                "last_tick_age_seconds":age}
+                "last_tick_age_seconds":age,"stale_ticks":self.stale_ticks,
+                "callback_errors":self.callback_errors}
 
     def clear_selection(self) -> None:
         with self._guard:
             self._accept_ticks=False
         self._stop.set()
         self.feed.clear()
+        with self._guard:
+            self.feed_state="WAITING_FOR_MAPPING"
         if self._candle_thread and self._candle_thread.is_alive():
             self._candle_thread.join(timeout=15)
         if self._candle_thread and self._candle_thread.is_alive():
@@ -232,6 +340,8 @@ class DhanSessionCoordinator:
             self._last_tick_at=None
             self._candle_thread=None
             self._stop=threading.Event()
+            self.stale_ticks=0
+            self.callback_errors=0
 
     def stop(self) -> None:
         with self._guard:
@@ -242,4 +352,3 @@ class DhanSessionCoordinator:
         if self._candle_thread and self._candle_thread.is_alive():
             self._candle_thread.join(timeout=2)
         self._candle_pool.shutdown(wait=True, cancel_futures=True)
-

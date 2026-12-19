@@ -1,14 +1,17 @@
 """Start Dhan quotes as soon as the exact session mapping is ready."""
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import datetime
 from typing import Callable
 from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.market_feed import DhanTickerFeed, Tick
+from dhan_desk_v2.observability import log_event
 
 IST=ZoneInfo("Asia/Kolkata")
+logger=logging.getLogger(__name__)
 
 
 class FeedSupervisor:
@@ -56,8 +59,17 @@ class FeedSupervisor:
             self._halt_current()
             with self._lock:
                 self._instruments=[]
-                self.state="WAITING_FOR_MAPPING"
-            self.on_state(self.state)
+            self._emit_state("WAITING_FOR_MAPPING")
+
+    def _emit_state(self, state: str) -> None:
+        with self._lock:
+            self.state=state
+        try:
+            self.on_state(state)
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.feed.state",
+                      stage="feed_supervisor_state", error=exc, retry_count=0,
+                      final_outcome="CALLBACK_ISOLATED")
 
     def _halt_current(self) -> None:
         with self._lock:
@@ -70,34 +82,50 @@ class FeedSupervisor:
         if worker and worker.is_alive() and worker is not threading.current_thread():
             worker.join(timeout=7)
         if ((supervisor and supervisor.is_alive()) or (worker and worker.is_alive())):
-            self.state="STOP_TIMEOUT"
-            self.on_state(self.state)
+            log_event(logger, logging.ERROR, "dhan.feed.state",
+                      stage="feed_supervisor_stop", error="FeedStopTimeout",
+                      retry_count=0, final_outcome="STOP_TIMEOUT")
+            self._emit_state("STOP_TIMEOUT")
             raise RuntimeError("Previous Dhan market feed did not stop; refusing a second subscription")
+
+    def _run_feed(self, feed, instruments, stop: threading.Event) -> None:
+        try:
+            feed.run(instruments, stop)
+        except Exception as exc:
+            # The supervisor thread must never die silently; surface ERROR so
+            # readiness fails closed and the next configure can restart.
+            log_event(logger, logging.ERROR, "dhan.feed.worker",
+                      stage="feed_supervisor_worker", error=exc, retry_count=0,
+                      final_outcome="WORKER_FAILED")
+            self._emit_state("ERROR")
 
     def _session_loop(self, stop:threading.Event) -> None:
         with self._lock:
             instruments=list(self._instruments)
         if not instruments:
-            self.state="WAITING_FOR_MAPPING"
-            self.on_state(self.state)
+            self._emit_state("WAITING_FOR_MAPPING")
             return
-        feed=self.feed_factory(self.client_id,self.token_provider,self.on_tick,self._set_state)
-        worker=threading.Thread(target=feed.run,args=(instruments,stop),
-            name="dhan-v2-market-feed",daemon=True)
-        with self._lock:
-            self._worker=worker
-        worker.start()
+        try:
+            feed=self.feed_factory(self.client_id,self.token_provider,self.on_tick,self._set_state)
+            worker=threading.Thread(target=self._run_feed,args=(feed,instruments,stop),
+                name="dhan-v2-market-feed",daemon=True)
+            with self._lock:
+                self._worker=worker
+            worker.start()
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "dhan.feed.worker",
+                      stage="feed_supervisor_start", error=exc, retry_count=0,
+                      final_outcome="WORKER_START_FAILED")
+            self._emit_state("ERROR")
+            return
         stop.wait()
         worker.join(timeout=5)
-        self.state="STOPPED" if not worker.is_alive() else "STOP_TIMEOUT"
-        self.on_state(self.state)
+        self._emit_state("STOPPED" if not worker.is_alive() else "STOP_TIMEOUT")
 
     def _set_state(self,state:str) -> None:
-        self.state=state
-        self.on_state(state)
+        self._emit_state(state)
 
     def stop(self) -> None:
         with self._configure_lock:
             self._halt_current()
-        self.state="STOPPED"
-        self.on_state(self.state)
+        self._emit_state("STOPPED")

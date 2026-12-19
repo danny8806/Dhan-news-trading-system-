@@ -9,17 +9,35 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import create_engine, text
 
 IST = ZoneInfo("Asia/Kolkata")
+ACTIVE_ORDER_STATUSES = ("RESERVED", "SUBMITTING", "SUBMISSION_UNKNOWN",
+                         "ACKNOWLEDGED", "PARTIAL", "EXIT_PARTIAL")
+
+
+def existing_reset_outcome(marker_outcome: str, has_newer_selection: bool) -> str:
+    """Decide what a repeated scheduled-reset tick should report.
+
+    A selection saved after the stored reset marker is never cleared by an old
+    marker.  Otherwise a stored RESET is reported as ALREADY_RESET so callers
+    can make their in-memory cleanup idempotent instead of clearing newly
+    selected symbols on every maintenance tick.
+    """
+    if has_newer_selection:
+        return "SKIPPED_NEWER_SELECTION"
+    if marker_outcome == "RESET":
+        return "ALREADY_RESET"
+    return marker_outcome
 
 
 class PostgresLedger:
     def __init__(self, url: str):
         if not url.startswith(("postgresql://", "postgresql+psycopg://")):
             raise ValueError("A PostgreSQL LIVE_DATABASE_URL is required")
-        # The execution runtime may have up to 25 order workers. Keep enough
-        # connections for reservation/update operations without making the
-        # database pool the throughput bottleneck.
-        self.engine = create_engine(url, pool_pre_ping=True, pool_size=10,
-                                    max_overflow=15, pool_timeout=10)
+        # The execution runtime may have up to 25 order workers plus
+        # reconciliation/readiness reads. Keep enough connections that the
+        # database pool is not a throughput bottleneck; pool_timeout keeps
+        # saturation bounded and visible.
+        self.engine = create_engine(url, pool_pre_ping=True, pool_size=15,
+                                    max_overflow=25, pool_timeout=15)
 
     def initialize(self) -> None:
         statements = [
@@ -111,7 +129,21 @@ class PostgresLedger:
 
     @staticmethod
     def _has_order_activity(conn,day:date) -> bool:
-        return bool(conn.execute(text("SELECT EXISTS(SELECT 1 FROM dhan_desk_v2.order_intents WHERE session_date=:day) OR EXISTS(SELECT 1 FROM dhan_desk_v2.positions WHERE session_date=:day)"),{"day":day}).scalar())
+        # Any open position (including one carried from a previous session) or
+        # unresolved live order intent protects state from list/reset edits.
+        # Expand the status values into explicit bind parameters; a tuple bound
+        # to "IN :param" is not expanded by SQLAlchemy text() and produces
+        # invalid SQL on both SQLite and PostgreSQL.
+        active_params = {f"active_{index}": status
+                         for index, status in enumerate(ACTIVE_ORDER_STATUSES)}
+        placeholders = ", ".join(f":active_{index}"
+                                 for index in range(len(ACTIVE_ORDER_STATUSES)))
+        return bool(conn.execute(text(
+            "SELECT EXISTS(SELECT 1 FROM dhan_desk_v2.order_intents WHERE session_date=:day) "
+            "OR EXISTS(SELECT 1 FROM dhan_desk_v2.positions) "
+            "OR EXISTS(SELECT 1 FROM dhan_desk_v2.order_intents "
+            f"WHERE status IN ({placeholders}))"),
+            {"day": day, **active_params}).scalar())
 
     @staticmethod
     def _assert_selection_change_allowed(conn,day:date) -> None:
@@ -148,21 +180,37 @@ class PostgresLedger:
         with self.engine.begin() as conn:
             self._assert_selection_change_allowed(conn, day)
             marker = conn.execute(text(
-                "SELECT outcome FROM dhan_desk_v2.session_resets "
-                "WHERE session_date=:day FOR UPDATE"), {"day": day}).scalar()
-            if marker:
-                return str(marker)
-            conn.execute(text(
-                "INSERT INTO dhan_desk_v2.sessions (session_date) VALUES (:day) "
-                "ON CONFLICT (session_date) DO NOTHING"), {"day": day})
-            row = conn.execute(text(
-                "SELECT updated_at FROM dhan_desk_v2.sessions "
+                "SELECT outcome,reset_at,updated_at FROM dhan_desk_v2.session_resets "
                 "WHERE session_date=:day FOR UPDATE"), {"day": day}).first()
-            if row and row[0] and row[0] > reset_at:
+            if marker is not None:
+                marker_outcome, marker_reset_at, marker_updated_at = (
+                    str(marker[0]), marker[1], marker[2])
+                session = conn.execute(text(
+                    "SELECT selection,locked,updated_at FROM dhan_desk_v2.sessions "
+                    "WHERE session_date=:day"), {"day": day}).first()
+                has_newer = bool(
+                    session and (session[1] or session[0] is not None)
+                    and session[2] and marker_updated_at
+                    and session[2] > marker_updated_at)
+                return existing_reset_outcome(marker_outcome, has_newer)
+            # Check any pre-existing session row before inserting a
+            # placeholder.  A placeholder created by this transaction has
+            # updated_at=now(), which at the 07:00 fallback is later than
+            # reset_at and must not be mistaken for a newer selection.
+            session = conn.execute(text(
+                "SELECT selection,locked,updated_at FROM dhan_desk_v2.sessions "
+                "WHERE session_date=:day FOR UPDATE"), {"day": day}).first()
+            has_newer = bool(
+                session and (session[1] or session[0] is not None)
+                and session[2] and session[2] > reset_at)
+            if has_newer:
                 outcome = "SKIPPED_NEWER_SELECTION"
             elif self._has_order_activity(conn, day):
                 raise ValueError("Scheduled reset blocked by order activity or an open position")
             else:
+                conn.execute(text(
+                    "INSERT INTO dhan_desk_v2.sessions (session_date) VALUES (:day) "
+                    "ON CONFLICT (session_date) DO NOTHING"), {"day": day})
                 conn.execute(text(
                     "UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,"
                     "locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() "

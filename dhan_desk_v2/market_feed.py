@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import struct
 import threading
@@ -13,7 +14,10 @@ from urllib.parse import urlencode
 
 import websocket
 
+from dhan_desk_v2.observability import log_event
+
 FEED_URL = "wss://api-feed.dhan.co"
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -49,7 +53,7 @@ def subscription_messages(instruments: list[tuple[str, str]]) -> list[str]:
         batch=unique[offset:offset + 100]
         messages.append(json.dumps({"RequestCode":15,"InstrumentCount":len(batch),
             "InstrumentList":[{"ExchangeSegment":segment,"SecurityId":security_id}
-                               for segment,security_id in batch]},separators=(",",":")))
+                               for segment, security_id in batch]},separators=(",",":")))
     return messages
 
 
@@ -64,6 +68,22 @@ class DhanTickerFeed:
         self.socket_factory=socket_factory
         self._socket_lock=threading.Lock()
         self._active_socket=None
+        self._counter_lock=threading.Lock()
+        self.malformed_packets=0
+        self.callback_errors=0
+        self.retry_count=0
+        self.reconnect_delay=1.0
+
+    def _emit_state(self, state: str) -> None:
+        try:
+            self.on_state(state)
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.feed.state", stage="market_feed_state",
+                      error=exc, final_outcome="CALLBACK_ISOLATED")
+
+    def _bump(self, attribute: str) -> None:
+        with self._counter_lock:
+            setattr(self, attribute, getattr(self, attribute) + 1)
 
     def _close_when_stopped(self, stop:threading.Event) -> None:
         stop.wait()
@@ -78,37 +98,87 @@ class DhanTickerFeed:
     def run(self, instruments: list[tuple[str, str]], stop: threading.Event) -> None:
         messages=subscription_messages(instruments)
         delay=1.0
+        retry_count=0
         generation=0
         closer=threading.Thread(target=self._close_when_stopped,args=(stop,),
                                 name="dhan-v2-feed-stop",daemon=True)
         closer.start()
         while not stop.is_set():
-            token=self.token_provider()
+            try:
+                token=self.token_provider()
+            except Exception as exc:
+                token=""
+                log_event(logger, logging.WARNING, "dhan.feed.auth", stage="market_feed_auth",
+                          error=exc, retry_count=retry_count, final_outcome="TOKEN_PROVIDER_FAILED")
             if not token:
-                self.on_state("AUTHENTICATION_REQUIRED")
+                retry_count += 1
+                self.retry_count=retry_count
+                self.reconnect_delay=delay
+                self._emit_state("AUTHENTICATION_REQUIRED")
+                log_event(logger, logging.WARNING, "dhan.feed.auth", stage="market_feed_auth",
+                          error="AuthenticationRequired", retry_count=retry_count,
+                          final_outcome="RECONNECT_PENDING")
                 stop.wait(min(delay, 10.0))
                 delay=min(delay*2,30.0)
                 continue
             url=FEED_URL+"?"+urlencode({"version":"2","token":token,
                                         "clientId":self.client_id,"authType":"2"})
             def on_open(ws):
-                nonlocal generation
+                nonlocal generation, delay, retry_count
                 generation += 1
-                for message in messages:
-                    ws.send(message)
-                self.on_state("CONNECTED")
+                delay = 1.0
+                retry_count = 0
+                self.retry_count=0
+                self.reconnect_delay=delay
+                try:
+                    for message in messages:
+                        ws.send(message)
+                except Exception as exc:
+                    log_event(logger, logging.WARNING, "dhan.feed.connection",
+                              stage="market_feed_subscribe", error=exc, retry_count=0,
+                              final_outcome="SUBSCRIBE_FAILED", generation=generation)
+                    self._emit_state("ERROR")
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    return
+                self._emit_state("CONNECTED")
+                log_event(logger, logging.INFO, "dhan.feed.connection", stage="market_feed_connect",
+                          retry_count=0, final_outcome="CONNECTED", generation=generation)
             def on_data(ws, payload, data_type, continue_flag):
                 if data_type != websocket.ABNF.OPCODE_BINARY:
                     return
-                tick=decode_ticker(payload)
-                if tick is not None:
+                try:
+                    tick=decode_ticker(payload)
+                except Exception as exc:
+                    # One malformed packet must never tear down the shared
+                    # subscription for every other symbol.
+                    self._bump("malformed_packets")
+                    log_event(logger, logging.WARNING, "dhan.feed.packet",
+                              stage="market_feed_decode", error=exc, retry_count=0,
+                              final_outcome="PACKET_ISOLATED", generation=generation)
+                    return
+                if tick is None:
+                    return
+                try:
                     self.on_tick(Tick(tick.security_id,tick.price,tick.exchange_time,generation,
                                       datetime.now(timezone.utc)))
+                except Exception as exc:
+                    self._bump("callback_errors")
+                    log_event(logger, logging.WARNING, "dhan.feed.packet",
+                              symbol=tick.security_id, stage="market_feed_callback",
+                              error=exc, retry_count=0, final_outcome="CALLBACK_ISOLATED",
+                              generation=generation)
             def on_error(ws, error):
-                # The websocket exception may contain the credential-bearing URL.
-                self.on_state("ERROR")
+                # The websocket exception may contain the credential-bearing URL;
+                # log_event records only the exception class name.
+                self._emit_state("ERROR")
+                log_event(logger, logging.WARNING, "dhan.feed.connection",
+                          stage="market_feed_socket", error=error, retry_count=retry_count,
+                          final_outcome="SOCKET_ERROR")
             def on_close(ws, status_code, message):
-                self.on_state("DISCONNECTED")
+                self._emit_state("DISCONNECTED")
             socket=self.socket_factory(url,on_open=on_open,on_data=on_data,
                                       on_error=on_error,on_close=on_close)
             with self._socket_lock:
@@ -119,12 +189,14 @@ class DhanTickerFeed:
                 except Exception:
                     pass
                 break
-            self.on_state("CONNECTING")
+            self._emit_state("CONNECTING")
+            failure=None
             try:
                 socket.run_forever(ping_interval=25,ping_timeout=10,
                                    reconnect=0,skip_utf8_validation=True)
-            except Exception:
-                self.on_state("ERROR")
+            except Exception as exc:
+                failure=exc
+                self._emit_state("ERROR")
             finally:
                 with self._socket_lock:
                     if self._active_socket is socket:
@@ -134,7 +206,14 @@ class DhanTickerFeed:
                 except Exception:
                     pass
             if not stop.is_set():
-                self.on_state("RECONNECTING")
+                retry_count += 1
+                self.retry_count=retry_count
+                self.reconnect_delay=delay
+                self._emit_state("RECONNECTING")
+                log_event(logger, logging.WARNING, "dhan.feed.connection",
+                          stage="market_feed_reconnect", error=failure or "Disconnected",
+                          retry_count=retry_count, final_outcome="RECONNECT_SCHEDULED",
+                          delay_seconds=round(delay, 3))
                 stop.wait(delay)
                 delay=min(delay*2,30.0)
             else:

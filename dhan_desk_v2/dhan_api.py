@@ -135,14 +135,25 @@ class DhanApi:
                  timeout: tuple[int, int] = (5, 20)) -> Any:
         with self._lock:
             token = self._token
+            expires_at = self._expires_at
         if not token:
             raise RuntimeError("Dhan session is not authenticated")
+        if expires_at is not None and datetime.now(IST) >= expires_at:
+            with self._lock:
+                if self._token == token:
+                    self._token = ""
+                    self._expires_at = None
+            raise RuntimeError("Dhan session token has expired")
         headers={"access-token": token, "client-id": self.client_id,
                  "Accept": "application/json", "Content-Type": "application/json"}
+        # GET /orders is the read-only order book; only POST /orders places
+        # an order. Treating the GET as a write would block its safe transport
+        # retry and misclassify rate-limit/rejection outcomes.
+        is_order_write = method.upper() == "POST" and path == "/orders"
         # GETs and broker-read POSTs are safe to retry once. Order writes are
         # intentionally excluded: an uncertain order must be reconciled, never
         # duplicated by a transport retry.
-        read_only = path != "/orders"
+        read_only = not is_order_write
         attempts = 2 if read_only else 1
         response = None
         for attempt in range(attempts):
@@ -162,10 +173,14 @@ class DhanApi:
                 if self._token == token:
                     self._token = ""
             raise RuntimeError("Dhan rejected the authenticated request")
-        if path == "/orders" and 400 <= response.status_code < 500:
+        if is_order_write and 400 <= response.status_code < 500 and response.status_code != 429:
             # This is distinct from a timeout: the broker answered and said
             # the order was not accepted, so a bounded exit retry is safe.
             raise DhanOrderRejectedError("Dhan explicitly rejected the order")
+        if is_order_write and response.status_code == 429:
+            # A throttled order request has an uncertain acceptance boundary;
+            # fail closed as non-retryable rather than risking a duplicate.
+            raise RuntimeError("Dhan rate limited the order request")
         response.raise_for_status()
         result = response.json()
         if isinstance(result, dict) and (result.get("errorCode") or result.get("errorType")):
@@ -204,18 +219,25 @@ class DhanApi:
         return output
 
     def opening_candle(self, security_id: str, session_date: str) -> dict[str, Any]:
+        # Dhan's intraday endpoint accepts date-only bounds and returns the
+        # full session of 1-minute candles (verified live: 375 bars including
+        # 09:15 IST). Datetime-form bounds can omit the 09:15 candle or return
+        # an empty array, so both bounds must stay date-only.
         result = self._request("POST", "/charts/intraday", payload={
             "securityId": str(security_id), "exchangeSegment": "NSE_EQ",
             "instrument": "EQUITY", "interval": 1, "oi": False,
-            "fromDate": session_date + " 09:15:00",
-            "toDate": session_date + " 09:16:00"})
+            "fromDate": session_date,
+            "toDate": session_date})
         if not isinstance(result, dict):
             raise RuntimeError("Dhan returned malformed candle data")
         return result
 
     def market_order(self, *, security_id: str, direction: str, quantity: int,
                      correlation_id: str) -> dict[str, Any]:
-        if not security_id.isdecimal() or direction not in {"LONG", "SHORT"} or quantity < 1:
+        security_id = str(security_id)
+        if (not security_id.isdecimal() or int(security_id) <= 0
+                or direction not in {"LONG", "SHORT"} or not isinstance(quantity, int)
+                or quantity < 1):
             raise ValueError("Invalid mapped market order")
         payload = {"dhanClientId": self.client_id, "correlationId": correlation_id,
                    "transactionType": "BUY" if direction == "LONG" else "SELL",

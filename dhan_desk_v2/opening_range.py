@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -45,7 +45,10 @@ def extract_opening_range(payload: dict, session: date, now: datetime) -> dict:
     if len(matches) != 1:
         raise ValueError("Exactly one completed 09:15 candle is required")
     i=matches[0]
-    o,h,l,c=(Decimal(str(data[k][i])) for k in ("open","high","low","close"))
+    try:
+        o,h,l,c=(Decimal(str(data[k][i])) for k in ("open","high","low","close"))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError("Dhan opening candle OHLC is inconsistent") from None
     if not all(x.is_finite() and x > 0 for x in (o,h,l,c)) or l > min(o,c) or h < max(o,c) or l >= h:
         raise ValueError("Dhan opening candle OHLC is inconsistent")
     return {"start":start.isoformat(),"end":(start+timedelta(minutes=1)).isoformat(),

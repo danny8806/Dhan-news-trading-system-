@@ -71,7 +71,7 @@ def test_audit_historical_request_contract_and_candle_selection():
     assert request[2]["json"] == {
         "securityId": "1333", "exchangeSegment": "NSE_EQ", "instrument": "EQUITY",
         "interval": 1, "oi": False,
-        "fromDate": "2026-12-18 09:15:00", "toDate": "2026-12-18 09:16:00",
+        "fromDate": "2026-12-18", "toDate": "2026-12-18",
     }
 
     opening = extract_opening_range(raw, DAY, START + timedelta(minutes=1))

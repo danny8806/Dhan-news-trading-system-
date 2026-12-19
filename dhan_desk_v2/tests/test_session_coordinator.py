@@ -155,4 +155,3 @@ def test_opening_candles_fetch_in_parallel_with_rate_limit_and_symbol_isolation(
     assert retry_batch == {"2"}
     assert max_active >= 2
     assert not worker.is_alive()
-

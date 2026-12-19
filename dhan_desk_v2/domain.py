@@ -11,11 +11,15 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
 SYMBOL = re.compile(r"[A-Z0-9&_-]{1,30}\Z")
+# Dhan's NSE_EQ ticker socket accepts at most 500 instruments per connection.
+# There is deliberately no per-direction or ten-symbol cap.
+MAX_SELECTION_SYMBOLS = 500
+MAX_CSV_BYTES = 64 * 1024
 
 
 def parse_selection_csv(raw: str, universe: set[str]) -> list[dict[str, str]]:
-    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 4096:
-        raise ValueError("CSV must be valid text no larger than 4 KB")
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_CSV_BYTES:
+        raise ValueError("CSV must be valid text no larger than 64 KB")
     try:
         rows = [r for r in csv.reader(io.StringIO(raw.lstrip("\ufeff")), strict=True)
                 if any(c.strip() for c in r)]
@@ -23,11 +27,10 @@ def parse_selection_csv(raw: str, universe: set[str]) -> list[dict[str, str]]:
         raise ValueError("CSV syntax is invalid") from None
     if not rows or [c.strip().lower() for c in rows[0]] != ["symbol", "direction"]:
         raise ValueError("CSV header must be symbol,direction")
-    if not 1 <= len(rows) - 1 <= 10:
-        raise ValueError("CSV must contain 1 to 10 symbols")
+    if not 1 <= len(rows) - 1 <= MAX_SELECTION_SYMBOLS:
+        raise ValueError(f"CSV must contain 1 to {MAX_SELECTION_SYMBOLS} symbols")
     result: list[dict[str, str]] = []
     seen: set[str] = set()
-    sides = {"LONG": 0, "SHORT": 0}
     for number, row in enumerate(rows[1:], 2):
         if len(row) != 2:
             raise ValueError(f"CSV row {number} must contain symbol,direction")
@@ -36,14 +39,11 @@ def parse_selection_csv(raw: str, universe: set[str]) -> list[dict[str, str]]:
             raise ValueError(f"CSV row {number} has an invalid symbol")
         if symbol not in universe:
             raise ValueError(f"CSV row {number} is outside the Dhan MIS universe")
-        if direction not in sides:
+        if direction not in {"LONG", "SHORT"}:
             raise ValueError(f"CSV row {number} direction must be LONG or SHORT")
         if symbol in seen:
             raise ValueError(f"CSV repeats {symbol}")
         seen.add(symbol)
-        sides[direction] += 1
-        if sides[direction] > 5:
-            raise ValueError(f"CSV allows at most five {direction} symbols")
         result.append({"symbol": symbol, "direction": direction})
     return result
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+from collections import Counter
 from dataclasses import dataclass
 
 import requests
@@ -41,10 +42,15 @@ def parse_master(csv_text: str, selected_symbols: set[str], allowed_universe: se
             found[symbol].append(Instrument(symbol=symbol, security_id=security_id))
     ambiguous = [symbol for symbol, rows in found.items() if len(rows) > 1]
     missing = [symbol for symbol, rows in found.items() if not rows]
-    if ambiguous or missing:
-        detail = ", ".join([*(f"ambiguous {s}" for s in ambiguous), *(f"missing {s}" for s in missing)])
+    unique = {symbol: rows[0] for symbol, rows in found.items() if len(rows) == 1}
+    id_counts = Counter(row.security_id for row in unique.values())
+    duplicates = [symbol for symbol, row in unique.items() if id_counts[row.security_id] > 1]
+    if ambiguous or missing or duplicates:
+        detail = ", ".join([*(f"ambiguous {s}" for s in ambiguous),
+                            *(f"missing {s}" for s in missing),
+                            *(f"duplicate security_id {s}" for s in duplicates)])
         raise ValueError("Exact Dhan NSE_EQ mapping failed: " + detail)
-    return {symbol: rows[0] for symbol, rows in found.items()}
+    return unique
 
 
 def parse_master_partial(csv_text: str, selected_symbols: set[str],
@@ -76,9 +82,14 @@ def parse_master_partial(csv_text: str, selected_symbols: set[str],
             found[symbol].append(Instrument(symbol=symbol, security_id=security_id))
     mapping: dict[str, Instrument] = {}
     errors: dict[str, str] = {}
+    unique = {symbol: rows[0] for symbol, rows in found.items() if len(rows) == 1}
+    id_counts = Counter(row.security_id for row in unique.values())
     for symbol, rows in found.items():
         if len(rows) == 1:
-            mapping[symbol] = rows[0]
+            if id_counts[rows[0].security_id] > 1:
+                errors[symbol] = "duplicate NSE_EQ security ID mapping"
+            else:
+                mapping[symbol] = rows[0]
         elif not rows:
             errors[symbol] = "exact NSE_EQ equity mapping missing"
         else:

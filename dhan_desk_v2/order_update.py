@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from typing import Callable
 
 import websocket
 
+from dhan_desk_v2.observability import log_event
+
 
 ORDER_UPDATE_URL = "wss://api-order-update.dhan.co"
+logger = logging.getLogger(__name__)
 
 
 class OrderUpdateSupervisor:
@@ -24,6 +28,18 @@ class OrderUpdateSupervisor:
         self._thread: threading.Thread | None = None
         self._socket_lock = threading.Lock()
         self._active_socket = None
+        self.retry_count = 0
+        self.reconnect_delay = 1.0
+        self.malformed_messages = 0
+        self.callback_errors = 0
+
+    def _emit_state(self, state: str) -> None:
+        try:
+            self.on_state(state)
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "dhan.order_update.state",
+                      stage="order_update_state", error=exc,
+                      final_outcome="CALLBACK_ISOLATED")
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -35,44 +51,103 @@ class OrderUpdateSupervisor:
 
     def _run(self) -> None:
         delay = 1.0
+        retry_count = 0
         while not self._stop.is_set():
-            token = self.token_provider()
+            try:
+                token = self.token_provider()
+            except Exception as exc:
+                token = ""
+                log_event(logger, logging.WARNING, "dhan.order_update.auth",
+                          stage="order_update_auth", error=exc, retry_count=retry_count,
+                          final_outcome="TOKEN_PROVIDER_FAILED")
             if not token:
-                self.on_state("AUTHENTICATION_REQUIRED")
+                retry_count += 1
+                self.retry_count = retry_count
+                self.reconnect_delay = delay
+                self._emit_state("AUTHENTICATION_REQUIRED")
+                log_event(logger, logging.WARNING, "dhan.order_update.auth",
+                          stage="order_update_auth", error="AuthenticationRequired",
+                          retry_count=retry_count, final_outcome="RECONNECT_PENDING")
                 self._stop.wait(min(delay, 10.0))
                 delay = min(delay * 2, 30.0)
                 continue
 
             def on_open(ws):
-                ws.send(json.dumps({"LoginReq": {"MsgCode": 42,
-                    "ClientId": str(self.client_id), "Token": str(token)},
-                    "UserType": "SELF"}))
-                self.on_state("CONNECTED")
+                nonlocal delay, retry_count
+                delay = 1.0
+                retry_count = 0
+                self.retry_count = 0
+                self.reconnect_delay = delay
+                try:
+                    ws.send(json.dumps({"LoginReq": {"MsgCode": 42,
+                        "ClientId": str(self.client_id), "Token": str(token)},
+                        "UserType": "SELF"}))
+                except Exception as exc:
+                    log_event(logger, logging.WARNING, "dhan.order_update.connection",
+                              stage="order_update_subscribe", error=exc, retry_count=0,
+                              final_outcome="LOGIN_SEND_FAILED")
+                    self._emit_state("ERROR")
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    return
+                self._emit_state("CONNECTED")
+                log_event(logger, logging.INFO, "dhan.order_update.connection",
+                          stage="order_update_connect", retry_count=0,
+                          final_outcome="CONNECTED")
 
             def on_message(ws, message):
                 try:
                     payload = json.loads(message)
-                    if isinstance(payload, dict) and payload.get("Type") == "order_alert":
-                        self.on_update(payload)
-                except (TypeError, ValueError):
-                    self.on_state("MALFORMED_MESSAGE")
+                except (TypeError, ValueError) as exc:
+                    self.malformed_messages += 1
+                    self._emit_state("MALFORMED_MESSAGE")
+                    log_event(logger, logging.WARNING, "dhan.order_update.message",
+                              stage="order_update_decode", error=exc, retry_count=0,
+                              final_outcome="MESSAGE_ISOLATED")
+                    return
+                if not isinstance(payload, dict):
+                    self.malformed_messages += 1
+                    log_event(logger, logging.WARNING, "dhan.order_update.message",
+                              stage="order_update_decode", error="UnexpectedPayload",
+                              retry_count=0, final_outcome="MESSAGE_ISOLATED")
+                    return
+                if payload.get("Type") != "order_alert":
+                    # Unknown/alive message types are harmless and must not
+                    # terminate the socket.
+                    return
+                try:
+                    self.on_update(payload)
+                except Exception as exc:
+                    self.callback_errors += 1
+                    log_event(logger, logging.WARNING, "dhan.order_update.message",
+                              symbol=(payload.get("Data") or {}).get("OrderNo")
+                              if isinstance(payload.get("Data"), dict) else None,
+                              stage="order_update_callback", error=exc, retry_count=0,
+                              final_outcome="CALLBACK_ISOLATED")
 
             def on_error(ws, error):
-                self.on_state("ERROR")
+                self._emit_state("ERROR")
+                log_event(logger, logging.WARNING, "dhan.order_update.connection",
+                          stage="order_update_socket", error=error, retry_count=retry_count,
+                          final_outcome="SOCKET_ERROR")
 
             def on_close(ws, status_code, message):
-                self.on_state("DISCONNECTED")
+                self._emit_state("DISCONNECTED")
 
             socket = self.socket_factory(ORDER_UPDATE_URL, on_open=on_open,
                 on_message=on_message, on_error=on_error, on_close=on_close)
             with self._socket_lock:
                 self._active_socket = socket
-            self.on_state("CONNECTING")
+            self._emit_state("CONNECTING")
+            failure = None
             try:
                 socket.run_forever(ping_interval=25, ping_timeout=10,
                                    reconnect=0, skip_utf8_validation=True)
-            except Exception:
-                self.on_state("ERROR")
+            except Exception as exc:
+                failure = exc
+                self._emit_state("ERROR")
             finally:
                 with self._socket_lock:
                     if self._active_socket is socket:
@@ -82,7 +157,14 @@ class OrderUpdateSupervisor:
                 except Exception:
                     pass
             if not self._stop.is_set():
-                self.on_state("RECONNECTING")
+                retry_count += 1
+                self.retry_count = retry_count
+                self.reconnect_delay = delay
+                self._emit_state("RECONNECTING")
+                log_event(logger, logging.WARNING, "dhan.order_update.connection",
+                          stage="order_update_reconnect", error=failure or "Disconnected",
+                          retry_count=retry_count, final_outcome="RECONNECT_SCHEDULED",
+                          delay_seconds=round(delay, 3))
                 self._stop.wait(delay)
                 delay = min(delay * 2, 30.0)
 

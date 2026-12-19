@@ -5,16 +5,17 @@ import hashlib
 import logging
 import os
 import threading
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, time
-from decimal import Decimal
+from datetime import date, datetime, time, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Callable
-from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.domain import DeskSettings, orb_cross, quantity_for, stop_price
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.dhan_api import DhanOrderRejectedError
+from dhan_desk_v2.observability import log_event
 
 IST=ZoneInfo("Asia/Kolkata")
 logger=logging.getLogger(__name__)
@@ -37,6 +38,22 @@ def _order_worker_count() -> int:
     except ValueError:
         configured = 25
     return max(1, min(25, configured))
+
+def _order_queue_limit() -> int:
+    try:
+        configured = int(os.environ.get("DHAN_ORDER_QUEUE_SIZE", "1024"))
+    except ValueError:
+        configured = 1024
+    return max(1, min(10000, configured))
+
+def _stale_tick_seconds() -> float:
+    try:
+        configured = float(os.environ.get("DHAN_STALE_TICK_SECONDS", "90"))
+    except ValueError:
+        configured = 90.0
+    return max(1.0, min(3600.0, configured))
+
+MAX_FUTURE_TICK_SKEW_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -79,7 +96,12 @@ class DhanExecutionRuntime:
         self._settings_cache:DeskSettings|None=None
         self._closed=threading.Event()
         self._worker_errors:list[str]=[]
+        self._inflight:set[str]=set()
+        self._stale_ticks=0
+        self._invalid_ticks=0
+        self._backpressure_events=0
         self._order_workers = _order_worker_count()
+        self._order_queue_limit = _order_queue_limit()
         self._order_pool=(ThreadPoolExecutor(max_workers=self._order_workers,
             thread_name_prefix="dhan-v2-order") if async_orders else None)
         if self._order_pool is not None:
@@ -87,31 +109,76 @@ class DhanExecutionRuntime:
             for future in warmers:
                 future.result(timeout=2)
 
+    @staticmethod
+    def _validated_mapping_by_id(mappings: dict) -> tuple[dict[str,dict], dict[str,str]]:
+        cleaned: dict[str,dict] = {}
+        by_id: dict[str,str] = {}
+        for symbol, row in (mappings or {}).items():
+            if not isinstance(row, dict):
+                raise ValueError(f"Dhan mapping for {symbol} is malformed")
+            security_id = str(row.get("security_id", "")).strip()
+            if not security_id.isdecimal() or int(security_id) <= 0:
+                raise ValueError(f"Dhan mapping for {symbol} has an invalid security_id")
+            if security_id in by_id and by_id[security_id] != symbol:
+                raise ValueError(
+                    f"Duplicate Dhan security_id mapping for {by_id[security_id]} and {symbol}")
+            cleaned[str(symbol)] = dict(row)
+            by_id[security_id] = str(symbol)
+        return cleaned, by_id
+
     def load_session(self, session_date:date, signals:list[dict], mappings:dict,
                      opening_ranges:dict[str,dict]|None=None) -> None:
+        cleaned_mappings, mapping_by_id = self._validated_mapping_by_id(mappings)
         with self._guard:
             self._signals={x["symbol"]:dict(x) for x in signals}
-            self._mappings=dict(mappings)
-            self._mapping_by_id={str(row["security_id"]):symbol for symbol,row in mappings.items()}
+            self._mappings=cleaned_mappings
+            self._mapping_by_id=mapping_by_id
             self._ranges=dict(opening_ranges or {})
             self._positions={p.symbol:p for p in self.store.open_positions(session_date)}
             self._settings_cache=None
             self._previous.clear()
             self._last_tick_meta.clear()
             self._session_date=session_date
+        log_event(logger, logging.INFO, "dhan.session.loaded", stage="session_load",
+                  retry_count=0, final_outcome="LOADED", signals=len(self._signals),
+                  mappings=len(self._mappings), session_date=session_date.isoformat())
 
     def reset_session(self, session_date: date) -> None:
-        """Drop only active in-memory state for a new session."""
+        """Drop active selection state for a reset target without losing risk state.
+
+        Open positions are never deleted from memory by a scheduled/selection
+        reset. Mappings for symbols with live positions are retained so stop
+        and EOD exits can still be evaluated, while new-entry state is cleared.
+        A newer in-memory session is protected from an older delayed reset.
+        """
         with self._guard:
+            active = getattr(self, "_session_date", None)
+            if active is not None and active > session_date:
+                log_event(logger, logging.INFO, "dhan.session.reset", stage="session_reset",
+                          retry_count=0, final_outcome="SKIPPED_NEWER_SESSION",
+                          session_date=session_date.isoformat())
+                return
+            protected = {p.symbol for p in self._positions.values() if p.quantity}
+            keep_mappings = {symbol: dict(self._mappings[symbol])
+                             for symbol in protected if symbol in self._mappings}
             self._signals.clear()
-            self._mappings.clear()
-            self._mapping_by_id.clear()
             self._ranges.clear()
             self._previous.clear()
             self._last_tick_meta.clear()
-            self._positions.clear()
+            self._mappings = keep_mappings
+            self._mapping_by_id = {str(row["security_id"]): symbol
+                                   for symbol, row in keep_mappings.items()}
+            # Deliberately preserve self._positions: open broker-confirmed
+            # positions are live risk and are owned by broker reconciliation.
+            # Keep their originating session date too so a later refresh reads
+            # the same ledger rows instead of dropping live risk.
             self._settings_cache = None
-            self._session_date = session_date
+            self._session_date = (active if protected and active is not None
+                                  else session_date)
+        log_event(logger, logging.INFO, "dhan.session.reset", stage="session_reset",
+                  retry_count=0,
+                  final_outcome="RESET_WITH_PROTECTED_POSITIONS" if protected else "RESET",
+                  protected_positions=len(protected), session_date=session_date.isoformat())
 
     def set_opening_range(self, symbol:str, opening_range:dict) -> None:
         """Publish one validated opening range without resetting tick state."""
@@ -149,19 +216,51 @@ class DhanExecutionRuntime:
             return self._submit(kind=kind, session=session, symbol=symbol,
                 security_id=security_id, direction=direction, quantity=quantity,
                 position_id=position_id, reason=reason)
-        if self._closed.is_set():
-            return {"status":"BLOCKED","reason":"runtime_stopping",
-                    "intent_id":self._intent_id(kind,session,position_id or symbol)}
         intent_id=self._intent_id(kind,session,position_id or symbol)
-        future=self._order_pool.submit(self._submit, kind=kind, session=session,
-            symbol=symbol, security_id=security_id, direction=direction,
-            quantity=quantity, position_id=position_id, reason=reason)
-        future.add_done_callback(self._record_worker_failure)
+        if self._closed.is_set():
+            log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
+                      stage="order_queue", error="RuntimeStopping", retry_count=0,
+                      final_outcome="BLOCKED_RUNTIME_STOPPING", intent_type=kind)
+            return {"status":"BLOCKED","reason":"runtime_stopping","intent_id":intent_id}
+        with self._guard:
+            if intent_id in self._inflight:
+                log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
+                          stage="order_queue", retry_count=0,
+                          final_outcome="DUPLICATE_OR_ALREADY_RESERVED", intent_type=kind)
+                return {"status":"DUPLICATE_OR_ALREADY_RESERVED","intent_id":intent_id}
+            if len(self._inflight) >= self._order_queue_limit:
+                self._backpressure_events += 1
+                log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
+                          stage="order_queue", error="OrderQueueFull", retry_count=0,
+                          final_outcome="BACKPRESSURE", intent_type=kind,
+                          queue_limit=self._order_queue_limit)
+                return {"status":"BACKPRESSURE","reason":"order_queue_full",
+                        "intent_id":intent_id}
+            self._inflight.add(intent_id)
+        try:
+            future=self._order_pool.submit(self._submit, kind=kind, session=session,
+                symbol=symbol, security_id=security_id, direction=direction,
+                quantity=quantity, position_id=position_id, reason=reason)
+        except Exception as exc:
+            with self._guard:
+                self._inflight.discard(intent_id)
+            log_event(logger, logging.ERROR, "dhan.order", symbol=symbol,
+                      stage="order_queue", error=exc, retry_count=0,
+                      final_outcome="QUEUE_SUBMIT_FAILED", intent_type=kind)
+            return {"status":"ERROR","reason":"order_queue_submit_failed",
+                    "intent_id":intent_id}
+        future.add_done_callback(
+            lambda done, _intent=intent_id, _symbol=symbol, _kind=kind:
+            self._on_order_done(done, _intent, _symbol, _kind))
         return {"status":"QUEUED","intent_id":intent_id}
 
-    def _record_worker_failure(self, future) -> None:
+    def _on_order_done(self, future, intent_id: str, symbol: str, kind: str) -> None:
+        with self._guard:
+            self._inflight.discard(intent_id)
         try:
             error=future.exception()
+        except CancelledError as exc:
+            error=exc
         except Exception as exc:
             error=exc
         if error is not None:
@@ -169,11 +268,35 @@ class DhanExecutionRuntime:
             with self._guard:
                 self._worker_errors.append(detail)
                 self._worker_errors=self._worker_errors[-20:]
-            logger.exception("Dhan order worker failed: %s", detail, exc_info=error)
+            log_event(logger, logging.ERROR, "dhan.order", symbol=symbol,
+                      stage="order_worker", error=error, retry_count=0,
+                      final_outcome="CANCELLED" if isinstance(error, CancelledError)
+                      else "WORKER_ERROR", intent_type=kind)
+            return
+        try:
+            result=future.result()
+        except Exception as exc:
+            result={"status":"ERROR","error":type(exc).__name__}
+        status=str(result.get("status","UNKNOWN")) if isinstance(result,dict) else "UNKNOWN"
+        attempts=int(result.get("attempts",0) or 0) if isinstance(result,dict) else 0
+        success=status in {"ACKNOWLEDGED","FILLED","QUEUED"}
+        log_event(logger, logging.INFO if success else logging.WARNING, "dhan.order",
+                  symbol=symbol, stage="order_worker", retry_count=attempts,
+                  final_outcome=status, intent_type=kind)
 
     def worker_errors(self) -> list[str]:
         with self._guard:
             return list(self._worker_errors)
+
+    def telemetry(self) -> dict:
+        with self._guard:
+            return {"inflight_orders": len(self._inflight),
+                    "order_queue_limit": self._order_queue_limit,
+                    "order_workers": self._order_workers,
+                    "backpressure_events": self._backpressure_events,
+                    "stale_ticks": self._stale_ticks,
+                    "invalid_ticks": self._invalid_ticks,
+                    "worker_errors": list(self._worker_errors)}
 
     def _submit(self, *, kind:str, session:date, symbol:str, security_id:str,
                 direction:str, quantity:int, position_id:str|None=None,
@@ -185,15 +308,26 @@ class DhanExecutionRuntime:
             "security_id":security_id,"direction":direction,"quantity":quantity,
             "position_id":position_id,"status":"RESERVED"}
         if not self.store.reserve_intent(record):
+            log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
+                      stage="order_reserve", retry_count=0,
+                      final_outcome="DUPLICATE_OR_ALREADY_RESERVED", intent_type=kind)
             return {"status":"DUPLICATE_OR_ALREADY_RESERVED","intent_id":intent_id}
         checks=self.readiness()
         required=(REQUIRED_ENTRY_GATES if kind=="ENTRY" else
                   REQUIRED_EOD_EXIT_GATES if reason=="EOD" else REQUIRED_EXIT_GATES)
         if not self._all_passed(checks,required):
-            self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"failed_gates":[k for k in required if checks.get(k) is not True]})
+            failed=[k for k in required if checks.get(k) is not True]
+            self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"failed_gates":failed})
+            log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
+                      stage="order_gates", error="ReadinessGateFailed", retry_count=0,
+                      final_outcome="BLOCKED_BEFORE_SEND", intent_type=kind,
+                      failed_gates=",".join(failed))
             return {"status":"BLOCKED","intent_id":intent_id}
         if kind=="ENTRY" and self._closed.is_set():
             self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"reason":"runtime_stopping"})
+            log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
+                      stage="order_gates", error="RuntimeStopping", retry_count=0,
+                      final_outcome="BLOCKED_BEFORE_SEND", intent_type=kind)
             return {"status":"BLOCKED","intent_id":intent_id}
         attempts=ENTRY_MAX_ATTEMPTS if kind=="ENTRY" else EXIT_MAX_ATTEMPTS
         self.store.update_intent(intent_id,"SUBMITTING",{"attempt":1})
@@ -201,15 +335,24 @@ class DhanExecutionRuntime:
             try:
                 result=self.broker.market_order(security_id=security_id,direction=direction,
                     quantity=quantity,correlation_id=correlation_id)
-            except DhanOrderRejectedError:
+            except DhanOrderRejectedError as exc:
                 if attempt < attempts:
                     self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
                     self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
+                    log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
+                              stage="broker_order", error=exc, retry_count=attempt,
+                              final_outcome="REJECTED_RETRY", intent_type=kind)
                     continue
                 self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"reconcile_required":False})
+                log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
+                          stage="broker_order", error=exc, retry_count=attempt,
+                          final_outcome="REJECTED", intent_type=kind)
                 return {"status":"REJECTED","intent_id":intent_id,"attempts":attempt}
-            except Exception:
+            except Exception as exc:
                 self.store.update_intent(intent_id,"SUBMISSION_UNKNOWN",{"attempt":attempt,"reconcile_required":True})
+                log_event(logger, logging.ERROR, "dhan.order", symbol=symbol,
+                          stage="broker_order", error=exc, retry_count=attempt,
+                          final_outcome="SUBMISSION_UNKNOWN", intent_type=kind)
                 return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id,"attempts":attempt}
             order_id=str(result.get("orderId") or result.get("order_id") or "") if isinstance(result,dict) else ""
             status=str(result.get("orderStatus") or result.get("status") or "").upper() if isinstance(result,dict) else ""
@@ -217,91 +360,193 @@ class DhanExecutionRuntime:
                 if attempt < attempts:
                     self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
                     self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
+                    log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
+                              stage="broker_order", error="BrokerRejected", retry_count=attempt,
+                              final_outcome="REJECTED_RETRY", intent_type=kind)
                     continue
                 self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"reconcile_required":False})
+                log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
+                          stage="broker_order", error="BrokerRejected", retry_count=attempt,
+                          final_outcome="REJECTED", intent_type=kind)
                 return {"status":"REJECTED","intent_id":intent_id,"attempts":attempt}
             if not order_id:
                 self.store.update_intent(intent_id,"SUBMISSION_UNKNOWN",{"attempt":attempt,"reconcile_required":True})
+                log_event(logger, logging.ERROR, "dhan.order", symbol=symbol,
+                          stage="broker_order", error="MalformedOrderResponse",
+                          retry_count=attempt, final_outcome="SUBMISSION_UNKNOWN",
+                          intent_type=kind)
                 return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id,"attempts":attempt}
             self.store.update_intent(intent_id,"ACKNOWLEDGED",{"broker_order_id":order_id,"attempt":attempt})
+            log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
+                      stage="broker_order", retry_count=attempt,
+                      final_outcome="ACKNOWLEDGED", intent_type=kind)
             return {"status":"ACKNOWLEDGED","intent_id":intent_id,"broker_order_id":order_id,"attempts":attempt}
         raise AssertionError("order attempt loop did not return")
+
+    def _symbol_hint(self, security_id) -> str:
+        raw = "-" if security_id in (None, "") else str(security_id)
+        if raw == "-":
+            return raw
+        with self._guard:
+            return self._mapping_by_id.get(raw, raw)
 
     def on_tick(self, tick:Tick) -> list[dict]:
         results=[]
         entry_candidate=None
         exit_candidates=[]
         now=self.clock().astimezone(IST)
-        with self._guard:
-            symbol=self._mapping_by_id.get(tick.security_id)
-            if not symbol:
-                return results
+        raw_security_id=getattr(tick,"security_id",None)
+        try:
             current=Decimal(str(tick.price))
-            received=tick.received_at or now.astimezone(ZoneInfo("UTC"))
-            prior_meta=self._last_tick_meta.get(symbol)
-            previous=self._previous.get(symbol)
-            if (prior_meta is None or prior_meta[0]!=tick.generation
-                    or (received-prior_meta[1]).total_seconds()>5):
-                previous=None
-            self._previous[symbol]=current
-            self._last_tick_meta[symbol]=(tick.generation,received)
-            signal=self._signals.get(symbol)
-            orb=self._ranges.get(symbol)
-            settings=self._settings()
-            position=self._positions.get(symbol)
-            has_open_position=bool(position and position.quantity)
-            if (signal and orb and not has_open_position and previous is not None
-                    and ENTRY_WINDOW_START<=now.time()<ENTRY_WINDOW_END):
-                direction=orb_cross(previous=previous,current=current,high=Decimal(str(orb["high"])),
-                    low=Decimal(str(orb["low"])),signal_direction=signal["direction"],
-                    trigger_mode=settings.trigger_mode)
-                if direction:
-                    quantity=quantity_for(current,settings)
-                    if quantity>0:
-                        entry_candidate={"session":self._session_date,"symbol":symbol,
-                            "security_id":tick.security_id,"direction":direction,"quantity":quantity}
-            for pos in self._positions.values():
-                if pos.symbol!=symbol or not pos.quantity:
-                    continue
-                should_exit=False
-                reason=""
-                if pos.stop_price is not None:
-                    stop=Decimal(str(pos.stop_price))
-                    should_exit=(current<=stop if pos.direction=="LONG" else current>=stop)
-                    reason="STOP_LOSS"
-                if now.time()>=time.fromisoformat(settings.eod_time):
-                    should_exit=True
-                    reason="EOD"
-                if should_exit:
-                    exit_candidates.append((pos,reason))
+        except Exception as exc:
+            with self._guard:
+                self._invalid_ticks += 1
+            log_event(logger, logging.WARNING, "dhan.tick",
+                      symbol=self._symbol_hint(raw_security_id), stage="tick_validate",
+                      error=exc, retry_count=0, final_outcome="IGNORED_INVALID_PRICE")
+            return results
+        if not current.is_finite() or current <= 0:
+            with self._guard:
+                self._invalid_ticks += 1
+            log_event(logger, logging.WARNING, "dhan.tick",
+                      symbol=self._symbol_hint(raw_security_id), stage="tick_validate",
+                      error="NonFiniteOrNonPositivePrice", retry_count=0,
+                      final_outcome="IGNORED_INVALID_PRICE")
+            return results
+        now_utc=now.astimezone(timezone.utc)
+        try:
+            received=getattr(tick,"received_at",None)
+            if received is not None and not isinstance(received, datetime):
+                raise TypeError("Tick received_at must be a datetime")
+            if received is not None:
+                received_utc=(received.astimezone(timezone.utc) if received.tzinfo
+                              else received.replace(tzinfo=timezone.utc))
+                age=(now_utc-received_utc).total_seconds()
+                if age>_stale_tick_seconds() or age < -MAX_FUTURE_TICK_SKEW_SECONDS:
+                    with self._guard:
+                        self._stale_ticks += 1
+                    log_event(logger, logging.WARNING, "dhan.tick",
+                              symbol=self._symbol_hint(raw_security_id),
+                              stage="tick_stale", error="StaleTick", retry_count=0,
+                              final_outcome="IGNORED_STALE", age_seconds=round(age, 3))
+                    return results
+        except Exception as exc:
+            with self._guard:
+                self._invalid_ticks += 1
+            log_event(logger, logging.WARNING, "dhan.tick",
+                      symbol=self._symbol_hint(raw_security_id), stage="tick_validate",
+                      error=exc, retry_count=0, final_outcome="IGNORED_INVALID_TIMESTAMP")
+            return results
+        symbol=None
+        try:
+            security_id=str(raw_security_id) if raw_security_id is not None else ""
+            generation=getattr(tick,"generation",0)
+            with self._guard:
+                symbol=self._mapping_by_id.get(security_id)
+                if not symbol:
+                    return results
+                received_dt=(received.astimezone(timezone.utc) if received is not None
+                             and received.tzinfo else
+                             received.replace(tzinfo=timezone.utc) if received is not None
+                             else now_utc)
+                prior_meta=self._last_tick_meta.get(symbol)
+                previous=self._previous.get(symbol)
+                if (prior_meta is None or prior_meta[0]!=generation
+                        or (received_dt-prior_meta[1]).total_seconds()>5):
+                    previous=None
+                self._previous[symbol]=current
+                self._last_tick_meta[symbol]=(generation,received_dt)
+                signal=self._signals.get(symbol)
+                orb=self._ranges.get(symbol)
+                settings=self._settings()
+                position=self._positions.get(symbol)
+                has_open_position=bool(position and position.quantity)
+                if (signal and orb and not has_open_position and previous is not None
+                        and ENTRY_WINDOW_START<=now.time()<ENTRY_WINDOW_END):
+                    direction=orb_cross(previous=previous,current=current,
+                        high=Decimal(str(orb["high"])),low=Decimal(str(orb["low"])),
+                        signal_direction=signal["direction"],trigger_mode=settings.trigger_mode)
+                    if direction:
+                        quantity=quantity_for(current,settings)
+                        if quantity>0:
+                            entry_candidate={"session":self._session_date,"symbol":symbol,
+                                "security_id":str(tick.security_id),"direction":direction,
+                                "quantity":quantity}
+                for pos in self._positions.values():
+                    if pos.symbol!=symbol or not pos.quantity:
+                        continue
+                    should_exit=False
+                    reason=""
+                    if pos.stop_price is not None:
+                        stop=Decimal(str(pos.stop_price))
+                        should_exit=(current<=stop if pos.direction=="LONG" else current>=stop)
+                        reason="STOP_LOSS"
+                    if now.time()>=time.fromisoformat(settings.eod_time):
+                        should_exit=True
+                        reason="EOD"
+                    if should_exit:
+                        exit_candidates.append((pos,reason))
+        except Exception as exc:
+            # A malformed range/stop or transient settings failure for one
+            # symbol must not abort other symbols or kill the feed callback.
+            log_event(logger, logging.ERROR, "dhan.tick",
+                      symbol=symbol or self._symbol_hint(raw_security_id), stage="tick_signal",
+                      error=exc, retry_count=0, final_outcome="ISOLATED")
+            return results
         # Never hold the shared quote-state lock across broker network I/O.
         if entry_candidate:
-            results.append(self._dispatch(kind="ENTRY",**entry_candidate))
+            try:
+                results.append(self._dispatch(kind="ENTRY",**entry_candidate))
+            except Exception as exc:
+                log_event(logger, logging.ERROR, "dhan.order",
+                          symbol=entry_candidate.get("symbol"), stage="entry_dispatch",
+                          error=exc, retry_count=0, final_outcome="ISOLATED")
+                results.append({"status":"ERROR","symbol":entry_candidate.get("symbol"),
+                                "error":type(exc).__name__})
         for pos,reason in exit_candidates:
-            result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
-                security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
-                quantity=pos.quantity,position_id=pos.position_id,reason=reason)
-            result["reason"]=reason
-            results.append(result)
+            try:
+                result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
+                    security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
+                    quantity=pos.quantity,position_id=pos.position_id,reason=reason)
+                result["reason"]=reason
+                results.append(result)
+            except Exception as exc:
+                log_event(logger, logging.ERROR, "dhan.order", symbol=pos.symbol,
+                          stage="exit_dispatch", error=exc, retry_count=0,
+                          final_outcome="ISOLATED", reason=reason)
+                results.append({"status":"ERROR","symbol":pos.symbol,"reason":reason,
+                                "error":type(exc).__name__})
         return results
 
     def on_timer(self) -> list[dict]:
         """Run scheduled exits even when no market ticks arrive at EOD."""
         now=self.clock().astimezone(IST)
-        with self._guard:
-            session=getattr(self,"_session_date",None)
-            if session is None or now.time()<time.fromisoformat(self._settings().eod_time):
-                return []
-            positions=list(self._positions.values())
+        try:
+            with self._guard:
+                session=getattr(self,"_session_date",None)
+                if session is None or now.time()<time.fromisoformat(self._settings().eod_time):
+                    return []
+                positions=list(self._positions.values())
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "dhan.timer", stage="eod_timer",
+                      error=exc, retry_count=0, final_outcome="ISOLATED")
+            return []
         results=[]
         for pos in positions:
             if not pos.quantity:
                 continue
-            result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
-                security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
-                quantity=pos.quantity,position_id=pos.position_id,reason="EOD")
-            result["reason"]="EOD"
-            results.append(result)
+            try:
+                result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
+                    security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
+                    quantity=pos.quantity,position_id=pos.position_id,reason="EOD")
+                result["reason"]="EOD"
+                results.append(result)
+            except Exception as exc:
+                log_event(logger, logging.ERROR, "dhan.order", symbol=pos.symbol,
+                          stage="eod_exit_dispatch", error=exc, retry_count=0,
+                          final_outcome="ISOLATED", reason="EOD")
+                results.append({"status":"ERROR","symbol":pos.symbol,"reason":"EOD",
+                                "error":type(exc).__name__})
         return results
 
     def confirm_fill(self, *, intent_id:str, position_id:str, session_date:date,
@@ -321,6 +566,9 @@ class DhanExecutionRuntime:
                 {"filled_quantity": quantity, **(intent_detail or {})})
         with self._guard:
             self._positions[symbol]=position
+        log_event(logger, logging.INFO, "dhan.position", symbol=symbol,
+                  stage="fill_confirm", retry_count=0,
+                  final_outcome=intent_status, quantity=quantity)
         return position
 
     def stop(self) -> None:

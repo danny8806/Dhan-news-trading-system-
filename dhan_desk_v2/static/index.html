@@ -28,14 +28,14 @@
         <button class="btn btn-secondary" id="unlockList" type="button" disabled>Unlock list</button>
         <button class="btn btn-secondary" id="resetList" type="button" disabled>Reset list</button>
         <button class="btn btn-secondary" id="refreshMapping" type="button" disabled>Refresh Dhan mapping</button>
-        <span class="helper" id="csvStatus">Maximum five LONG and five SHORT symbols.</span></div>
+        <span class="helper" id="csvStatus">Up to 500 symbols; any mix of LONG and SHORT.</span></div>
       <div class="selection-grid">
         <article class="selection-card group-two"><h3><span class="group-indicator green"></span>LONG</h3>
           <div class="table-wrap"><table><thead><tr><th>SYMBOL</th><th>DHAN ID</th><th>MAPPING</th></tr></thead><tbody id="longRows"><tr><td class="empty" colspan="3">No locked symbols.</td></tr></tbody></table></div></article>
         <article class="selection-card group-one"><h3><span class="group-indicator red"></span>SHORT</h3>
           <div class="table-wrap"><table><thead><tr><th>SYMBOL</th><th>DHAN ID</th><th>MAPPING</th></tr></thead><tbody id="shortRows"><tr><td class="empty" colspan="3">No locked symbols.</td></tr></tbody></table></div></article>
       </div>
-      <div class="helper" id="selectionMeta">A fresh session list starts at 07:00 IST. Unlock or reset is allowed only before order activity, with live OFF. History is retained.</div>
+      <div class="helper" id="selectionMeta">Session reset runs at 19:00 IST with a 07:00 IST fallback. Unlock or reset is allowed only before order activity, with live OFF; an old reset marker never clears a newer selection. History is retained.</div>
     </section>
     <aside class="right-rail"><section class="panel live-card">
       <div class="panel-head live-head"><div class="live-title"><div class="live-icon">⌁</div><div><span class="section-kicker">02 / EXECUTION</span><h2>Dhan Live</h2><p>Opening-range entry and position management</p></div></div>

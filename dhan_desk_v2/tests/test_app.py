@@ -1,8 +1,11 @@
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
 import dhan_desk_v2.app as service
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 class MemoryLedgerForTests:
@@ -189,4 +192,17 @@ def test_exit_is_not_marked_filled_without_terminal_broker_status(monkeypatch):
     monkeypatch.setattr(service, "ledger", Ledger())
     monkeypatch.setattr(service, "dhan", Broker())
     service.reconcile_broker_books()
+
+
+def test_scheduled_reset_targets_next_regular_session_at_19_and_current_at_07(monkeypatch):
+    evening = service.scheduled_reset_target(datetime(2026, 12, 18, 19, 0, tzinfo=IST))
+    assert evening[0] == date(2026, 12, 21)
+    assert evening[2] == "EVENING"
+
+    monkeypatch.setattr(service, "current_day", lambda: date(2026, 12, 21))
+    morning = service.scheduled_reset_target(datetime(2026, 12, 21, 7, 1, tzinfo=IST))
+    assert morning[0] == date(2026, 12, 21)
+    assert morning[1].hour == 7
+    assert morning[2] == "MORNING_FALLBACK"
+    assert service.scheduled_reset_target(datetime(2026, 12, 21, 10, 0, tzinfo=IST)) is None
 
