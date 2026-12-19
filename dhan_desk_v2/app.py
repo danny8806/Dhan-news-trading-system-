@@ -54,6 +54,7 @@ stop_runtime = threading.Event()
 stop_maintenance = threading.Event()
 last_fallback_poll = 0.0
 last_book_recovery_poll = 0.0
+last_normal_reconcile_poll = 0.0
 last_broker_books_monotonic = 0.0
 last_broker_books_error: str | None = None
 login_attempts: dict[str, list[float]] = {}
@@ -311,7 +312,7 @@ def runtime_settings() -> DeskSettings:
         eod_time=str(saved.get("eod_time", "15:00")))
 
 
-def runtime_readiness() -> dict[str, bool]:
+def runtime_readiness() -> dict[str, bool | float | None]:
     day = current_day()
     try:
         current = ledger.session(day) if ledger else {}
@@ -342,6 +343,11 @@ def runtime_readiness() -> dict[str, bool]:
     in_entry_window = 9 * 60 + 16 <= now_minutes < 9 * 60 + 30
     feed_ok = bool(session_coordinator and session_coordinator.feed_state == "CONNECTED" and
                    (not in_entry_window or (feed_age is not None and feed_age <= 90)))
+    order_message_age = None
+    if order_update_supervisor is not None:
+        last_message = order_update_supervisor.last_message_monotonic
+        if last_message:
+            order_message_age = max(0.0, time.monotonic() - last_message)
     return {
         "dhan_authenticated": bool(dhan and dhan.authenticated),
         "ledger_healthy": ledger_ok,
@@ -351,6 +357,7 @@ def runtime_readiness() -> dict[str, bool]:
         "market_feed_fresh": feed_ok,
         "market_window": in_entry_window,
         "order_update_connected": order_update_state == "CONNECTED",
+        "order_update_message_age_seconds": order_message_age,
         "broker_books_fresh": bool(last_broker_books_monotonic and
                                     time.monotonic() - last_broker_books_monotonic <= 45.0 and
                                     not last_broker_books_error),
@@ -618,7 +625,7 @@ def scheduled_session_maintenance() -> None:
 
 def runtime_worker() -> None:
     """Run EOD exits and the REST stop fallback without blocking the feed."""
-    global last_fallback_poll, last_book_recovery_poll
+    global last_fallback_poll, last_book_recovery_poll, last_normal_reconcile_poll
     while not stop_runtime.wait(1.0):
         if execution_runtime is None or ledger is None or dhan is None:
             continue
@@ -639,6 +646,18 @@ def runtime_worker() -> None:
                 log_event(logger, logging.WARNING, "dhan.reconcile",
                           stage="book_recovery", error=exc, retry_count=0,
                           final_outcome="RECONCILE_FAILED")
+        # A connected socket can still miss an individual alert. Reconcile on
+        # a bounded cadence while connected so broker books remain authoritative
+        # even when no WebSocket callback is observed.
+        if (order_update_state == "CONNECTED"
+                and time.monotonic() - last_normal_reconcile_poll >= 30.0):
+            try:
+                last_normal_reconcile_poll = time.monotonic()
+                reconcile_broker_books()
+            except Exception as exc:
+                log_event(logger, logging.WARNING, "dhan.reconcile",
+                          stage="periodic_connected_reconcile", error=exc,
+                          retry_count=0, final_outcome="RECONCILE_FAILED")
         # If the WebSocket is unavailable, protect existing positions with a
         # throttled batched REST LTP snapshot. This is an exit/stop fallback;
         # it is never used to authorize a new entry.
@@ -661,13 +680,14 @@ def runtime_worker() -> None:
 
 
 def startup() -> None:
-    global ledger, dhan, auth_thread, runtime_thread, maintenance_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state, last_broker_books_monotonic, last_broker_books_error
+    global ledger, dhan, auth_thread, runtime_thread, maintenance_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state, last_broker_books_monotonic, last_broker_books_error, last_normal_reconcile_poll
     session_coordinator = None
     execution_runtime = None
     order_update_supervisor = None
     order_update_state = "NOT_CONFIGURED"
     last_broker_books_monotonic = 0.0
     last_broker_books_error = None
+    last_normal_reconcile_poll = 0.0
     dhan = None
     database_url = os.environ.get("LIVE_DATABASE_URL", "")
     if not database_url:

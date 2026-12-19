@@ -21,10 +21,10 @@ from requests.adapters import HTTPAdapter
 AUTH_URL = "https://auth.dhan.co/app/generateAccessToken"
 API_URL = "https://api.dhan.co/v2"
 IST = ZoneInfo("Asia/Kolkata")
-# Dhan publishes independent limits: Order APIs 25/sec, Data APIs 10/sec,
-# and Non-Trading APIs 100/sec.  Keep separate schedulers so a candle batch
-# cannot unnecessarily throttle order placement or portfolio reads.
-REQUEST_MIN_INTERVALS = {"orders": 0.041, "data": 0.101, "non_trading": 0.011}
+# Dhan documentation and support currently disagree on the ceilings. Use the
+# stricter support limits with a small safety margin until Dhan confirms the
+# account limit: 10 order, 5 data, and 20 non-trading calls per second.
+REQUEST_MIN_INTERVALS = {"orders": 0.1, "data": 0.2, "non_trading": 0.05}
 
 
 class DhanOrderRejectedError(RuntimeError):

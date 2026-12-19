@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from typing import Callable
 
 import websocket
@@ -32,6 +33,11 @@ class OrderUpdateSupervisor:
         self.reconnect_delay = 1.0
         self.malformed_messages = 0
         self.callback_errors = 0
+        # An idle order stream is valid, so this is observability only. The
+        # application performs periodic broker-book reconciliation to detect a
+        # missed update even when the socket appears connected.
+        self.last_message_monotonic = 0.0
+        self.last_order_alert_monotonic = 0.0
 
     def _emit_state(self, state: str) -> None:
         try:
@@ -98,6 +104,7 @@ class OrderUpdateSupervisor:
                           final_outcome="CONNECTED")
 
             def on_message(ws, message):
+                self.last_message_monotonic = time.monotonic()
                 try:
                     payload = json.loads(message)
                 except (TypeError, ValueError) as exc:
@@ -117,6 +124,7 @@ class OrderUpdateSupervisor:
                     # Unknown/alive message types are harmless and must not
                     # terminate the socket.
                     return
+                self.last_order_alert_monotonic = time.monotonic()
                 try:
                     self.on_update(payload)
                 except Exception as exc:
