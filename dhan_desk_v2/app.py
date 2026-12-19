@@ -1067,18 +1067,13 @@ def put_settings(body: SettingsBody):
 
 @app.put("/api/live/control", dependencies=[Depends(require_login), Depends(require_origin)])
 def put_live_control(body: SwitchBody):
-    if body.enabled:
-        if execution_runtime is None or dhan is None:
-            raise HTTPException(503, "Dhan execution runtime is not connected")
-        checks = runtime_readiness()
-        required = ("dhan_authenticated", "ledger_healthy", "mapping_fresh")
-        if not all(checks.get(key) is True for key in required):
-            raise HTTPException(409, "Dhan, ledger, and exact session mapping must be ready")
-        _ledger().set_control(True)
-        log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
-                  retry_count=0, final_outcome="ENABLED")
-        return {"live_switch": True, "readiness": runtime_readiness()}
-    _ledger().set_control(False)
+    # The switch records operator intent; readiness gates are enforced on every
+    # entry submission by the execution runtime. Allow arming before the session
+    # list and market feed are ready so preparation can complete after locking.
+    _ledger().set_control(body.enabled)
+    outcome = "ENABLED" if body.enabled else "DISABLED"
     log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
-              retry_count=0, final_outcome="DISABLED")
+              retry_count=0, final_outcome=outcome)
+    if body.enabled:
+        return {"live_switch": True, "readiness": runtime_readiness()}
     return {"live_switch": False}
