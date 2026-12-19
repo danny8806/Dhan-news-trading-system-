@@ -101,4 +101,3 @@ class FeedSupervisor:
             self._halt_current()
         self.state="STOPPED"
         self.on_state(self.state)
-

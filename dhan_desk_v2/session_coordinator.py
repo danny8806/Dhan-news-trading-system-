@@ -66,15 +66,29 @@ class DhanSessionCoordinator:
         if not selection or not mapping or not set(mapping) <= selected:
             raise ValueError("At least one exact Dhan mapping is required before feed subscription")
         with self._guard:
-            if self._candle_thread and self._candle_thread.is_alive() and self._stop.is_set():
-                raise RuntimeError("Previous opening-candle task has not stopped")
             previous=(self._session_date,self._selection,self._mapping,self._accept_ticks)
             self._accept_ticks=False
+            old_thread=self._candle_thread
+            old_stop=self._stop
+            if old_thread and old_thread.is_alive():
+                old_stop.set()
+        if old_thread and old_thread.is_alive():
+            old_thread.join(timeout=15)
+            if old_thread.is_alive():
+                with self._guard:
+                    self._accept_ticks=previous[3]
+                raise RuntimeError("Previous opening-candle task has not stopped")
         try:
             self.feed.configure([v["security_id"] for v in mapping.values()])
         except Exception:
             with self._guard:
                 self._session_date,self._selection,self._mapping,self._accept_ticks=previous
+                self._stop=threading.Event()
+                if previous[0] is not None and previous[3]:
+                    self._candle_thread=threading.Thread(
+                        target=self._opening_candle_loop,args=(self._stop,previous[0]),
+                        name="dhan-v2-opening-range",daemon=True)
+                    self._candle_thread.start()
             raise
         with self._guard:
             self._session_date=session_date
@@ -193,7 +207,7 @@ class DhanSessionCoordinator:
         age=None if last_tick is None else max(0.0,(now.astimezone(ZoneInfo("UTC"))-last_tick).total_seconds())
         return {"state":self.feed_state,"subscribed_symbols":len(mapping),
                 "mapped_at":None if day is None else day.isoformat(),
-                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15-15:00 IST",
+                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15–15:00 IST",
                 "opening_candle_ready_after":"09:16 IST","last_tick":None if last_tick is None else last_tick.isoformat(),
                 "last_tick_age_seconds":age}
 
@@ -226,4 +240,3 @@ class DhanSessionCoordinator:
         if self._candle_thread and self._candle_thread.is_alive():
             self._candle_thread.join(timeout=2)
         self._candle_pool.shutdown(wait=True, cancel_futures=True)
-

@@ -124,4 +124,3 @@ def quantity_for(price: Decimal, settings: DeskSettings) -> int:
     if not price.is_finite() or price <= 0:
         return 0
     return int(settings.capital_per_stock // price)
-

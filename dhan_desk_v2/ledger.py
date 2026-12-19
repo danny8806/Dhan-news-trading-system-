@@ -15,8 +15,11 @@ class PostgresLedger:
     def __init__(self, url: str):
         if not url.startswith(("postgresql://", "postgresql+psycopg://")):
             raise ValueError("A PostgreSQL LIVE_DATABASE_URL is required")
-        self.engine = create_engine(url, pool_pre_ping=True, pool_size=2,
-                                    max_overflow=1, pool_timeout=5)
+        # The execution runtime may have up to 25 order workers. Keep enough
+        # connections for reservation/update operations without making the
+        # database pool the throughput bottleneck.
+        self.engine = create_engine(url, pool_pre_ping=True, pool_size=10,
+                                    max_overflow=15, pool_timeout=10)
 
     def initialize(self) -> None:
         statements = [
@@ -204,6 +207,23 @@ class PostgresLedger:
             rows=conn.execute(text("SELECT intent_id,session_date,symbol,direction,payload,status,intent_type,position_id,correlation_id,security_id,quantity,broker_order_id FROM dhan_desk_v2.order_intents WHERE session_date=:day AND status NOT IN ('FILLED','REJECTED','CANCELLED')"),{"day":day}).mappings().all()
         return [dict(row) for row in rows]
 
+    def record_order_update(self, day: date, update: dict[str, Any]) -> None:
+        data = update.get("Data") if isinstance(update, dict) else None
+        if not isinstance(data, dict):
+            return
+        order_id = str(data.get("orderNo") or data.get("OrderNo") or
+                       data.get("orderId") or data.get("OrderId") or "")
+        status = str(data.get("status") or data.get("Status") or
+                     data.get("orderStatus") or data.get("OrderStatus") or "").upper()
+        if not order_id or not status:
+            return
+        with self.engine.begin() as conn:
+            conn.execute(text("UPDATE dhan_desk_v2.order_intents SET status=:status, broker_order_id=COALESCE(broker_order_id,:order_id), payload=payload || CAST(:detail AS jsonb), updated_at=now() WHERE session_date=:day AND (broker_order_id=:order_id OR correlation_id=:correlation_id)"),
+                         {"day": day, "status": status, "order_id": order_id,
+                          "correlation_id": str(data.get("correlationId") or
+                                                data.get("CorrelationId") or ""),
+                          "detail": json.dumps({"order_update": data})})
+
     def close_position(self, position_id:str) -> None:
         with self.engine.begin() as conn:
             conn.execute(text("DELETE FROM dhan_desk_v2.positions WHERE position_id=:position_id"),{"position_id":position_id})
@@ -234,5 +254,4 @@ class PostgresLedger:
                           "symbol":position.symbol,"payload":json.dumps(payload)})
             conn.execute(text("UPDATE dhan_desk_v2.order_intents SET status='FILLED',updated_at=now() WHERE intent_id=:intent_id"),
                          {"intent_id":intent_id})
-
 

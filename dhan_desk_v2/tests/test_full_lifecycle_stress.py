@@ -200,6 +200,31 @@ def test_live_order_io_is_async_and_does_not_block_tick_callback():
     assert len(broker.calls) == 1
 
 
+def test_async_order_worker_failure_is_visible_in_runtime_telemetry():
+    class BrokenStore(ConcurrentStore):
+        def reserve_intent(self, record):
+            raise RuntimeError("database unavailable")
+
+    runtime = DhanExecutionRuntime(
+        broker=ConcurrentBroker(), store=BrokenStore(), readiness=lambda: ready(),
+        settings=lambda: DeskSettings(quantity=1),
+        clock=lambda: datetime(2026, 12, 18, 9, 20, tzinfo=IST),
+        async_orders=True,
+    )
+    runtime.load_session(DAY, [{"symbol": "ABC", "direction": "LONG"}],
+                         {"ABC": {"security_id": "1"}},
+                         {"ABC": {"high": "100", "low": "95"}})
+    stamp = datetime(2026, 12, 18, 3, 50, tzinfo=timezone.utc)
+    runtime.on_tick(Tick("1", Decimal("99"), stamp, 1, stamp))
+    result = runtime.on_tick(Tick("1", Decimal("101"), stamp, 1, stamp))
+    assert result[0]["status"] == "QUEUED"
+    deadline = time.monotonic() + 1
+    while not runtime.worker_errors() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    runtime.stop()
+    assert runtime.worker_errors() == ["RuntimeError"]
+
+
 def test_tick_callback_does_not_wait_for_tick_persistence():
     saved = []
     saved_lock = threading.Lock()
@@ -328,3 +353,32 @@ def test_read_only_dhan_request_retries_once_but_order_transport_does_not():
         raise AssertionError("order transport failure should propagate")
     assert len(order_session.calls) == 1
 
+
+def test_fifty_open_positions_receive_eod_exit_intents_and_orders():
+    symbols = [f"S{index:03d}" for index in range(50)]
+    positions = []
+    for index, symbol in enumerate(symbols):
+        from dhan_desk_v2.runtime import Position
+        positions.append(Position(f"pos-{index}", DAY, symbol, str(index + 1),
+            "LONG", 1, Decimal("100"), Decimal("105"), Decimal("95"), None))
+
+    store = ConcurrentStore()
+    store.positions = {position.symbol: position for position in positions}
+    broker = ConcurrentBroker()
+    runtime = DhanExecutionRuntime(
+        broker=broker, store=store, readiness=lambda: ready(),
+        settings=lambda: DeskSettings(eod_time="15:00"),
+        clock=lambda: datetime(2026, 12, 18, 15, 0, tzinfo=IST),
+        async_orders=True)
+    mappings = {symbol: {"security_id": str(index + 1)}
+                for index, symbol in enumerate(symbols)}
+    runtime.load_session(DAY, [], mappings, {})
+    results = runtime.on_timer()
+    deadline = time.monotonic() + 3
+    while len(broker.calls) < 50 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    runtime.stop()
+
+    assert len(results) == 50
+    assert len(broker.calls) == 50
+    assert {row["security_id"] for row in broker.calls} == {str(index + 1) for index in range(50)}

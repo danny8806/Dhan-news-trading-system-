@@ -127,3 +127,66 @@ def test_list_unlock_is_blocked_when_live_is_on_or_activity_exists(monkeypatch,t
         assert blocked.status_code==409
 
 
+def test_malformed_broker_book_envelope_is_ignored(monkeypatch):
+    class Runtime:
+        def refresh_positions(self):
+            pass
+
+    class Ledger:
+        def save_broker_books(self, day, books):
+            self.saved = books
+
+        def opening_ranges(self, day):
+            return {}
+
+        def pending_intents(self, day):
+            raise AssertionError("malformed books must not enter reconciliation")
+
+    class Broker:
+        authenticated = True
+
+        def account_books(self):
+            return {"orders": {"data": {"unexpected": "shape"}},
+                    "positions": {"data": {"unexpected": "shape"}},
+                    "trades": []}
+
+    monkeypatch.setattr(service, "execution_runtime", Runtime())
+    monkeypatch.setattr(service, "ledger", Ledger())
+    monkeypatch.setattr(service, "dhan", Broker())
+    service.reconcile_broker_books()
+
+
+def test_exit_is_not_marked_filled_without_terminal_broker_status(monkeypatch):
+    class Runtime:
+        def refresh_positions(self):
+            pass
+
+    class Ledger:
+        def save_broker_books(self, day, books):
+            pass
+
+        def opening_ranges(self, day):
+            return {}
+
+        def pending_intents(self, day):
+            return [{"intent_id": "i1", "intent_type": "EXIT", "position_id": "p1",
+                     "security_id": "123", "correlation_id": "c1", "broker_order_id": "o1"}]
+
+        def update_intent(self, *args):
+            raise AssertionError("unconfirmed exit must remain pending")
+
+        def close_position(self, *args):
+            raise AssertionError("unconfirmed exit must retain the position")
+
+    class Broker:
+        authenticated = True
+
+        def account_books(self):
+            return {"orders": [{"orderId": "o1", "orderStatus": "PENDING"}],
+                    "positions": [], "trades": []}
+
+    monkeypatch.setattr(service, "execution_runtime", Runtime())
+    monkeypatch.setattr(service, "ledger", Ledger())
+    monkeypatch.setattr(service, "dhan", Broker())
+    service.reconcile_broker_books()
+

@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta
+import threading
+import time
 from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.dhan_api import DhanApi, current_totp
@@ -130,3 +132,25 @@ def test_authentication_account_mismatch_clears_token():
         raise AssertionError("account mismatch must fail closed")
     assert not client.authenticated
 
+
+def test_shared_request_scheduler_spaces_concurrent_reads():
+    starts = []
+    lock = threading.Lock()
+
+    class RecordingSession(FakeSession):
+        def request(self, method, url, **kwargs):
+            with lock:
+                starts.append(time.monotonic())
+            return FakeResponse({"ok": True})
+
+    client = DhanApi("1234567890", "1234", "JBSWY3DPEHPK3PXP", RecordingSession())
+    client._token = "already-authenticated"
+    threads = [threading.Thread(target=client._request, args=("POST", "/marketfeed/ltp"))
+               for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(starts) == 3
+    assert all(later - earlier >= 0.09
+               for earlier, later in zip(starts, starts[1:]))

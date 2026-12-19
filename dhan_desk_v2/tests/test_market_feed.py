@@ -140,4 +140,3 @@ def test_websocket_stop_closes_a_blocked_socket():
     stop.set()
     worker.join(1)
     assert closed.is_set() and not worker.is_alive()
-

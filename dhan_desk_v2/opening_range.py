@@ -50,4 +50,3 @@ def extract_opening_range(payload: dict, session: date, now: datetime) -> dict:
         raise ValueError("Dhan opening candle OHLC is inconsistent")
     return {"start":start.isoformat(),"end":(start+timedelta(minutes=1)).isoformat(),
             "open":o,"high":h,"low":l,"close":c,"source":"DHAN_INTRADAY_1M"}
-

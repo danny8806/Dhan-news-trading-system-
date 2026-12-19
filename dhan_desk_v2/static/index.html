@@ -8,22 +8,22 @@
 <body>
 <div class="app-shell"><main class="workspace">
   <header class="topbar">
-    <div class="header-left"><div class="header-logo" aria-hidden="true">DD<span>?</span></div>
+    <div class="header-left"><div class="header-logo" aria-hidden="true">DD<span>↗</span></div>
       <div class="header-copy"><div class="header-eyebrow">LIVE TRADING WORKSPACE <span>/</span> INDIA EQUITIES</div>
-      <h1>Dhan Live Desk</h1><p>Session CSV � Dhan execution</p></div><span class="live-label"><i></i> DHAN EXECUTION</span>
+      <h1>Dhan Live Desk</h1><p>Session CSV · Dhan execution</p></div><span class="live-label"><i></i> DHAN EXECUTION</span>
     </div>
     <div class="topright"><span class="status"><i class="dot" id="dhanDot"></i><span id="dhanStatus">Dhan connecting</span></span>
       <span class="status"><i class="dot" id="feedDot"></i><span id="feedStatus">Feed waiting</span></span>
-      <span class="status" id="clockStatus">Session -</span><button class="logout" id="logout" type="button">Sign out</button></div>
+      <span class="status" id="clockStatus">Session —</span><button class="logout" id="logout" type="button">Sign out</button></div>
   </header>
   <div class="primary-grid">
     <section class="panel selection-panel" id="selection">
-      <div class="panel-head selection-head"><div class="section-heading"><span class="section-icon">?</span>
+      <div class="panel-head selection-head"><div class="section-heading"><span class="section-icon">◎</span>
         <div><span class="section-kicker">01 / SESSION INPUT</span><h2>Selected Stocks</h2><p>Upload the session CSV, map every symbol, then lock the list.</p></div>
         <span class="pill" id="listState">Waiting for CSV</span></div></div>
-      <div class="field csv-field"><label for="csvInput">CSV � symbol,direction</label>
+      <div class="field csv-field"><label for="csvInput">CSV · symbol,direction</label>
         <textarea id="csvInput" rows="7" spellcheck="false" placeholder="symbol,direction&#10;ABC,LONG&#10;XYZ,SHORT"></textarea></div>
-      <div class="filebar"><label class="file-input-wrap" for="csvFile"> Choose CSV<input id="csvFile" type="file" accept=".csv,text/csv"></label>
+      <div class="filebar"><label class="file-input-wrap" for="csvFile">↑ Choose CSV<input id="csvFile" type="file" accept=".csv,text/csv"></label>
         <button class="btn btn-primary" id="lockList" type="button">Lock session list</button>
         <button class="btn btn-secondary" id="unlockList" type="button" disabled>Unlock list</button>
         <button class="btn btn-secondary" id="resetList" type="button" disabled>Reset list</button>
@@ -38,19 +38,19 @@
       <div class="helper" id="selectionMeta">A fresh session list starts at 07:00 IST. Unlock or reset is allowed only before order activity, with live OFF. History is retained.</div>
     </section>
     <aside class="right-rail"><section class="panel live-card">
-      <div class="panel-head live-head"><div class="live-title"><div class="live-icon">?</div><div><span class="section-kicker">02 / EXECUTION</span><h2>Dhan Live</h2><p>Opening-range entry and position management</p></div></div>
+      <div class="panel-head live-head"><div class="live-title"><div class="live-icon">⌁</div><div><span class="section-kicker">02 / EXECUTION</span><h2>Dhan Live</h2><p>Opening-range entry and position management</p></div></div>
         <button class="btn gate off" id="liveGate" type="button" disabled title="Runtime is not yet connected"><i class="dot bad"></i><span>LIVE OFF</span></button></div>
-      <div class="status-hero"><div class="status-check">?</div><div class="status-hero-copy"><span class="section-kicker">SYSTEM READINESS</span><strong id="readinessTitle">Checking</strong><p id="readinessText">Loading service state.</p></div></div>
+      <div class="status-hero"><div class="status-check">◎</div><div class="status-hero-copy"><span class="section-kicker">SYSTEM READINESS</span><strong id="readinessTitle">Checking</strong><p id="readinessText">Loading service state.</p></div></div>
       <div class="status-list">
-        <div class="status-line"><span class="status-line-icon">?</span><span><b>Market mapping</b><small id="mappingState">Waiting for Dhan mapping</small></span><span class="status-line-state">CHECK</span></div>
-        <div class="status-line"><span class="status-line-icon">?</span><span><b>Opening range</b><small>09:15 candle � evaluate after 09:16 IST</small></span><span class="status-line-state">CHECK</span></div>
-        <div class="status-line"><span class="status-line-icon">?</span><span><b>Execution runtime</b><small id="runtimeState">Not connected</small></span><span class="status-line-state">BLOCKED</span></div>
+        <div class="status-line"><span class="status-line-icon">◈</span><span><b>Market mapping</b><small id="mappingState">Waiting for Dhan mapping</small></span><span class="status-line-state">CHECK</span></div>
+        <div class="status-line"><span class="status-line-icon">⇄</span><span><b>Opening range</b><small>09:15 candle · evaluate after 09:16 IST</small></span><span class="status-line-state">CHECK</span></div>
+        <div class="status-line"><span class="status-line-icon">◉</span><span><b>Execution runtime</b><small id="runtimeState">Not connected</small></span><span class="status-line-state">BLOCKED</span></div>
       </div>
-      <div class="settings-disclosure"><div class="settings-title">Strategy &amp; risk settings <span>Sizing � ORB � SL � EOD</span></div>
+      <div class="settings-disclosure"><div class="settings-title">Strategy &amp; risk settings <span>Sizing · ORB · SL · EOD</span></div>
         <form id="settingsForm"><div class="setting-grid">
           <div class="field"><label for="sizeMode">POSITION SIZE</label><select id="sizeMode"><option value="QUANTITY">Quantity per stock</option><option value="CAPITAL">Capital per stock</option></select></div>
           <div class="field" id="quantityWrap"><label for="quantity">QUANTITY / STOCK</label><input id="quantity" type="number" min="1" max="100000" value="2"></div>
-          <div class="field hidden" id="capitalWrap"><label for="capital">CAPITAL / STOCK (?)</label><input id="capital" type="number" min="1" value="100000"></div>
+          <div class="field hidden" id="capitalWrap"><label for="capital">CAPITAL / STOCK (₹)</label><input id="capital" type="number" min="1" value="100000"></div>
           <div class="field"><label for="triggerMode">ORB TRIGGER</label><select id="triggerMode"><option value="SIGNAL_DIRECTION">Signal direction only</option><option value="FIRST_CROSS_ANY_DIRECTION">First cross either side</option></select></div>
           <div class="field"><label for="stopMode">STOP LOSS</label><select id="stopMode"><option value="OFF">OFF</option><option value="ORB_HIGH_LOW">ORB high / low</option><option value="PERCENT">Percent from fill</option></select></div>
           <div class="field"><label for="stopPercent">STOP %</label><input id="stopPercent" type="number" min="0.1" max="20" step="0.1" value="1"></div>
@@ -60,9 +60,9 @@
       </div>
     </section></aside>
   </div>
-  <section class="metrics"><article class="metric metric-realized"><div class="metric-label">TODAY REALIZED P&amp;L</div><div class="metric-value">-</div><div class="metric-foot">Awaiting broker book</div></article>
-    <article class="metric metric-open"><div class="metric-label">OPEN P&amp;L</div><div class="metric-value">-</div><div class="metric-foot">Awaiting Dhan position sync</div></article>
-    <article class="metric metric-positions"><div class="metric-label">OPEN POSITIONS</div><div class="metric-value">-</div><div class="metric-foot">Broker-confirmed positions</div></article>
+  <section class="metrics"><article class="metric metric-realized"><div class="metric-label">TODAY REALIZED P&amp;L</div><div class="metric-value">—</div><div class="metric-foot">Awaiting broker book</div></article>
+    <article class="metric metric-open"><div class="metric-label">OPEN P&amp;L</div><div class="metric-value">—</div><div class="metric-foot">Awaiting Dhan position sync</div></article>
+    <article class="metric metric-positions"><div class="metric-label">OPEN POSITIONS</div><div class="metric-value">—</div><div class="metric-foot">Broker-confirmed positions</div></article>
     <article class="metric metric-lifetime"><div class="metric-label">DURABLE LEDGER</div><div class="metric-value" id="ledgerMetric">CHECK</div><div class="metric-foot">PostgreSQL state</div></article></section>
   <section class="bottom-data-grid">
     <section class="panel data-panel"><div class="panel-head"><div><span class="section-kicker">LIVE EXPOSURE</span><h2>Open Positions</h2><p>Dhan-confirmed positions, stops and scheduled exits.</p></div></div><div class="table-wrap"><table><thead><tr><th>SYMBOL</th><th>SIDE</th><th>QTY</th><th>AVG FILL</th><th>MARK</th><th>STOP</th><th>STATE</th></tr></thead><tbody><tr><td class="empty" colspan="7">Runtime is not connected.</td></tr></tbody></table></div></section>
@@ -71,4 +71,3 @@
   <footer class="footer"><span><b>DD</b> DHAN LIVE DESK</span><span>All times Asia/Kolkata</span></footer>
 </main></div><script src="/static/app.js"></script>
 </body></html>
-

@@ -120,4 +120,3 @@ class DhanInstrumentMaster:
             chunks.append(chunk)
         text = b"".join(chunks).decode("utf-8-sig", errors="strict")
         return parse_master_partial(text, selected_symbols, allowed_universe)
-

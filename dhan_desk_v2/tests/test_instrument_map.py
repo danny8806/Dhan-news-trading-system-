@@ -28,4 +28,3 @@ def test_partial_mapping_keeps_valid_symbols_when_one_symbol_fails():
         {"ABC", "BAD"}, {"ABC", "BAD"})
     assert mapping["ABC"].security_id == "1"
     assert errors == {"BAD": "exact NSE_EQ equity mapping missing"}
-

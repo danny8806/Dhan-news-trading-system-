@@ -61,6 +61,25 @@ def test_partial_mapping_starts_feed_for_valid_symbols_only():
     coordinator.clear_selection()
 
 
+def test_mapping_refresh_stops_old_candle_worker_before_replacing_it():
+    class CandleApi(Api):
+        def opening_candle(self, _security_id, _day):
+            return {"timestamp": [1797565500], "open": [100], "high": [101],
+                    "low": [99], "close": [100.5]}
+
+    coordinator = DhanSessionCoordinator(api=CandleApi(), ledger=Ledger(), feed_factory=Feed,
+        clock=lambda: datetime(2026, 12, 18, 8, 30, tzinfo=ZoneInfo("Asia/Kolkata")))
+    coordinator.configure(date(2026, 12, 18), [{"symbol": "ABC", "direction": "LONG"}],
+                          {"ABC": {"security_id": "1"}})
+    old_thread = coordinator._candle_thread
+    coordinator.configure(date(2026, 12, 18), [{"symbol": "XYZ", "direction": "SHORT"}],
+                          {"XYZ": {"security_id": "2"}})
+    assert old_thread is not coordinator._candle_thread
+    assert not old_thread.is_alive()
+    assert coordinator._mapping == {"XYZ": {"security_id": "2"}}
+    coordinator.clear_selection()
+
+
 def test_opening_candles_fetch_in_parallel_with_rate_limit_and_symbol_isolation():
     day = date(2026, 12, 18)
     ist = ZoneInfo("Asia/Kolkata")
@@ -135,4 +154,3 @@ def test_opening_candles_fetch_in_parallel_with_rate_limit_and_symbol_isolation(
     assert retry_batch == {"2"}
     assert max_active >= 2
     assert not worker.is_alive()
-

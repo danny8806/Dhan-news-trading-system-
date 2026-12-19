@@ -37,4 +37,3 @@ def test_current_dhan_envelope_and_legacy_start_time_are_both_normalized():
               "low": [99], "close": [101]}
     result = extract_opening_range(legacy, DAY, START + timedelta(minutes=1))
     assert result["open"] == 100
-

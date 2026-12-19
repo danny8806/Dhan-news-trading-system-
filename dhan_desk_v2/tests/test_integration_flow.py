@@ -293,4 +293,3 @@ def test_symbols_enter_in_parallel_and_one_broker_failure_does_not_block_others(
     assert len(broker.calls) == 3
     assert {row["status"] for row in results} == {"ACKNOWLEDGED", "SUBMISSION_UNKNOWN"}
     assert len([row for row in results if row["status"] == "ACKNOWLEDGED"]) == 2
-

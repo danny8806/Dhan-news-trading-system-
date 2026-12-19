@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+import time
 from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.domain import DeskSettings
@@ -151,3 +152,37 @@ def test_exit_retries_once_after_explicit_rejection_and_never_retries_unknown():
     assert result[0]["attempts"]==2
     assert len(broker.calls)==2
 
+
+def test_async_worker_exception_is_recorded():
+    class BrokenStore(Store):
+        def reserve_intent(self, record):
+            raise RuntimeError("persistence unavailable")
+
+    now=[datetime(2026,12,18,9,20,tzinfo=IST)]
+    runtime=DhanExecutionRuntime(broker=Broker(),store=BrokenStore(),
+        readiness=lambda:ready(),settings=lambda:DeskSettings(quantity=2),
+        clock=lambda:now[0],async_orders=True)
+    try:
+        runtime.load_session(date(2026,12,18),[{"symbol":"ABC","direction":"LONG"}],
+            {"ABC":{"security_id":"12345"}},{"ABC":{"high":"100","low":"95"}})
+        stamp=now[0].astimezone(ZoneInfo("UTC"))
+        runtime.on_tick(Tick("12345",Decimal("99"),stamp,1,stamp))
+        result=runtime.on_tick(Tick("12345",Decimal("100.1"),stamp,1,stamp))
+        assert result[0]["status"] == "QUEUED"
+        deadline=time.monotonic()+2
+        while not runtime.worker_errors() and time.monotonic()<deadline:
+            time.sleep(0.01)
+        assert runtime.worker_errors() == ["RuntimeError"]
+    finally:
+        runtime.stop()
+
+
+def test_async_order_capacity_defaults_to_dhan_order_limit(monkeypatch):
+    monkeypatch.delenv("DHAN_ORDER_WORKERS", raising=False)
+    runtime = DhanExecutionRuntime(broker=Broker(), store=Store(),
+        readiness=lambda: ready(), settings=lambda: DeskSettings(),
+        async_orders=True)
+    try:
+        assert runtime._order_workers == 25
+    finally:
+        runtime.stop()

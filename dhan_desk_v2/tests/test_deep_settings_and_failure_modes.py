@@ -179,4 +179,3 @@ def test_malformed_broker_response_becomes_unknown_and_is_not_retried():
     assert first[0]["status"] == "SUBMISSION_UNKNOWN"
     assert second[0]["status"] == "DUPLICATE_OR_ALREADY_RESERVED"
     assert len(broker.calls) == 1
-

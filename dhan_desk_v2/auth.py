@@ -25,4 +25,3 @@ def valid_session(token: str, secret: str, *, now: int | None = None,
         return hmac.compare_digest(signature, expected) and 0 <= current - issued <= max_age
     except (ValueError, TypeError):
         return False
-

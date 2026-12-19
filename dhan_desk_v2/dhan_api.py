@@ -21,6 +21,10 @@ from requests.adapters import HTTPAdapter
 AUTH_URL = "https://auth.dhan.co/app/generateAccessToken"
 API_URL = "https://api.dhan.co/v2"
 IST = ZoneInfo("Asia/Kolkata")
+# Dhan publishes independent limits: Order APIs 25/sec, Data APIs 10/sec,
+# and Non-Trading APIs 100/sec.  Keep separate schedulers so a candle batch
+# cannot unnecessarily throttle order placement or portfolio reads.
+REQUEST_MIN_INTERVALS = {"orders": 0.041, "data": 0.101, "non_trading": 0.011}
 
 
 class DhanOrderRejectedError(RuntimeError):
@@ -56,6 +60,26 @@ class DhanApi:
         self._token = ""
         self._expires_at: datetime | None = None
         self._created_at: datetime | None = None
+        self._request_schedule_locks = {key: threading.Lock() for key in REQUEST_MIN_INTERVALS}
+        self._next_request_at = {key: 0.0 for key in REQUEST_MIN_INTERVALS}
+
+    @staticmethod
+    def _request_bucket(path: str) -> str:
+        if path == "/orders":
+            return "orders"
+        if path in {"/charts/intraday", "/marketfeed/ltp"}:
+            return "data"
+        return "non_trading"
+
+    def _pace_request(self, path: str) -> None:
+        bucket = self._request_bucket(path)
+        with self._request_schedule_locks[bucket]:
+            now = time.monotonic()
+            delay = self._next_request_at[bucket] - now
+            if delay > 0:
+                time.sleep(delay)
+                now = time.monotonic()
+            self._next_request_at[bucket] = now + REQUEST_MIN_INTERVALS[bucket]
 
     @classmethod
     def from_environment(cls) -> "DhanApi":
@@ -123,6 +147,7 @@ class DhanApi:
         response = None
         for attempt in range(attempts):
             try:
+                self._pace_request(path)
                 response = self._session.request(method, API_URL + path,
                     headers=headers, json=payload, timeout=timeout,
                     allow_redirects=False)
@@ -208,4 +233,3 @@ class DhanApi:
             self._token = ""
             self._expires_at = None
             self._created_at = None
-

@@ -142,4 +142,3 @@ class DhanTickerFeed:
                     socket.close()
                 except Exception:
                     pass
-

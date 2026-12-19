@@ -26,6 +26,7 @@ from dhan_desk_v2.ledger import PostgresLedger
 from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
 from dhan_desk_v2.runtime import DhanExecutionRuntime
 from dhan_desk_v2.market_feed import Tick
+from dhan_desk_v2.order_update import OrderUpdateSupervisor
 
 from dotenv import load_dotenv
 
@@ -39,6 +40,8 @@ dhan: DhanApi | None = None
 instrument_master=DhanInstrumentMaster()
 session_coordinator:DhanSessionCoordinator|None=None
 execution_runtime:DhanExecutionRuntime|None=None
+order_update_supervisor:OrderUpdateSupervisor|None=None
+order_update_state = "NOT_CONFIGURED"
 auth_state = {"state": "NOT_CONFIGURED", "last_success": None, "error": None}
 auth_thread: threading.Thread | None = None
 runtime_thread: threading.Thread | None = None
@@ -90,7 +93,7 @@ def _next_login_time(now: datetime) -> datetime:
 
 
 def ensure_runtime_components() -> bool:
-    global execution_runtime, session_coordinator
+    global execution_runtime, session_coordinator, order_update_supervisor
     if dhan is None or ledger is None:
         return False
     if execution_runtime is not None and session_coordinator is not None:
@@ -100,6 +103,9 @@ def ensure_runtime_components() -> bool:
     session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
         on_tick_callback=_runtime_tick,
         on_opening_range_callback=_runtime_opening_range)
+    order_update_supervisor = OrderUpdateSupervisor(
+        dhan.client_id, dhan.feed_token, _on_order_update, _on_order_update_state)
+    order_update_supervisor.start()
     saved = ledger.session(current_day())
     if saved.get("locked") and saved.get("mapping"):
         try:
@@ -110,6 +116,41 @@ def ensure_runtime_components() -> bool:
             # The service remains available; the next mapping refresh can retry.
             pass
     return True
+
+
+def _on_order_update_state(state: str) -> None:
+    global order_update_state
+    order_update_state = state
+    # Reconcile once after connection/reconnection to recover updates that may
+    # have arrived while the socket was unavailable. Normal order changes are
+    # handled directly by the Order Update callback below.
+    if state == "CONNECTED":
+        try:
+            reconcile_broker_books()
+        except Exception:
+            pass
+
+
+def _on_order_update(payload: dict) -> None:
+    """Persist live order status; REST reconciliation remains recovery-only."""
+    if ledger is None:
+        return
+    data = payload.get("Data") if isinstance(payload, dict) else None
+    status = str(data.get("status") or data.get("Status") or
+                 data.get("orderStatus") or data.get("OrderStatus") or "").upper() if isinstance(data, dict) else ""
+    recorder = getattr(ledger, "record_order_update", None)
+    if recorder:
+        try:
+            recorder(current_day(), payload)
+        except Exception:
+            pass
+    # A TRADED event is the trigger to fetch the authoritative position book;
+    # this is event-driven and avoids polling the order/position APIs.
+    if status == "TRADED":
+        try:
+            reconcile_broker_books()
+        except Exception:
+            pass
 
 
 def auto_login_worker() -> None:
@@ -207,8 +248,19 @@ def _book_rows(value):
         data=value.get("data")
         if isinstance(data, list):
             return [row for row in data if isinstance(row, dict)]
-        return [value]
-    return []
+        if isinstance(data, dict):
+            for key in ("orders", "positions", "trades", "items"):
+                rows=data.get(key)
+                if isinstance(rows, list):
+                    return [row for row in rows if isinstance(row, dict)]
+            return None
+        # A single broker row is valid; an envelope with no row-like fields is
+        # malformed and must not be interpreted as one position/order.
+        if any(key in value for key in ("orderId", "order_id", "securityId", "security_id",
+                                        "netQty", "status", "orderStatus")):
+            return [value]
+        return None
+    return None
 
 
 def reconcile_broker_books() -> None:
@@ -217,12 +269,16 @@ def reconcile_broker_books() -> None:
         return
     day=current_day()
     books=dhan.account_books()
+    if not isinstance(books, dict):
+        return
     ledger.save_broker_books(day,books)
     refresh_positions = getattr(execution_runtime, "refresh_positions", None)
     if refresh_positions:
         refresh_positions()
     orders=_book_rows(books.get("orders"))
     positions=_book_rows(books.get("positions"))
+    if orders is None or positions is None:
+        return
     position_by_security={}
     for row in positions:
         try:
@@ -243,7 +299,11 @@ def reconcile_broker_books() -> None:
                 continue
             if intent.get("intent_type")=="EXIT":
                 position_id=intent.get("position_id")
-                if str(intent.get("security_id")) not in position_by_security:
+                # Absence from a snapshot is not proof of an executed exit.
+                # Require an explicit terminal broker status before deleting
+                # the local position; otherwise a transient/partial book read
+                # could make the system forget a live position.
+                if status in {"TRADED", "FILLED"} and str(intent.get("security_id")) not in position_by_security:
                     if position_id:
                         ledger.close_position(position_id)
                     ledger.update_intent(intent["intent_id"],"FILLED",{"reconciled":True})
@@ -267,10 +327,15 @@ def reconcile_broker_books() -> None:
         except Exception:
             # One malformed/rejected symbol must not block other symbols.
             continue
+    # Refresh after fills and closes so the in-memory hot position state does
+    # not retain a position that the broker books already removed.
+    refresh_positions = getattr(execution_runtime, "refresh_positions", None)
+    if refresh_positions:
+        refresh_positions()
 
 
 def runtime_worker() -> None:
-    """Run scheduled exits and broker reconciliation without blocking the feed."""
+    """Run EOD exits and the REST stop fallback without blocking the feed."""
     global last_fallback_poll
     while not stop_runtime.wait(1.0):
         if execution_runtime is None or ledger is None or dhan is None:
@@ -296,20 +361,14 @@ def runtime_worker() -> None:
                             _runtime_tick(Tick(security_id, price, stamp, 0, stamp))
                 except Exception:
                     pass
-        # Broker books are deliberately polled only while authenticated. The
-        # result is persisted for reconciliation/observability; writes are
-        # never retried based on a transport exception.
-        if int(time.monotonic()) % 5 == 0 and dhan.authenticated:
-            try:
-                reconcile_broker_books()
-            except Exception:
-                pass
 
 
 def startup() -> None:
-    global ledger, dhan, auth_thread, runtime_thread, session_coordinator, execution_runtime
+    global ledger, dhan, auth_thread, runtime_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state
     session_coordinator = None
     execution_runtime = None
+    order_update_supervisor = None
+    order_update_state = "NOT_CONFIGURED"
     dhan = None
     database_url = os.environ.get("LIVE_DATABASE_URL", "")
     if not database_url:
@@ -334,6 +393,8 @@ def shutdown() -> None:
     stop_auth.set()
     if auth_thread:
         auth_thread.join(timeout=2)
+    if order_update_supervisor:
+        order_update_supervisor.stop()
     if runtime_thread:
         runtime_thread.join(timeout=2)
     if execution_runtime:
@@ -407,6 +468,9 @@ class SettingsBody(BaseModel):
 def health():
     return {"status": "up", "service": "dhan-desk-v2",
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
+            "order_update": {"state": order_update_state,
+                             "connect_trigger": "AUTHENTICATED",
+                             "reconciliation": "ON_CONNECT_AND_TRADED"},
             "market_feed": "NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
 
 
@@ -470,7 +534,7 @@ def state():
             "universe_count": len(load_universe()),
             "mapping_ready":bool(current.get("mapping")),
             "market_feed": {**({"state":"NOT_CONFIGURED"} if session_coordinator is None else session_coordinator.snapshot()),
-                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15-15:00 IST",
+                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15–15:00 IST",
                             "opening_range_after":"09:16 IST"},
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
             "readiness": runtime_readiness() if ledger else {},
@@ -613,4 +677,3 @@ def put_live_control(body: SwitchBody):
         return {"live_switch": True, "readiness": runtime_readiness()}
     _ledger().set_control(False)
     return {"live_switch": False}
-

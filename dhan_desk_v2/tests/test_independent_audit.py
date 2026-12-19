@@ -224,4 +224,3 @@ def test_audit_tick_to_order_to_actual_direction_stop_and_eod():
     assert eod[0]["reason"] == "EOD"
     assert broker.orders[1]["direction"] == "LONG"
     assert broker.orders[1]["quantity"] == 10
-

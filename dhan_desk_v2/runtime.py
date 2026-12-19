@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, time
@@ -15,6 +17,7 @@ from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.dhan_api import DhanOrderRejectedError
 
 IST=ZoneInfo("Asia/Kolkata")
+logger=logging.getLogger(__name__)
 ENTRY_WINDOW_START=time(9,16)
 ENTRY_WINDOW_END=time(9,30)
 # These are deliberately limited to gates this service can verify locally.
@@ -26,6 +29,13 @@ REQUIRED_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 REQUIRED_EOD_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 ENTRY_MAX_ATTEMPTS=2
 EXIT_MAX_ATTEMPTS=2
+
+def _order_worker_count() -> int:
+    try:
+        configured = int(os.environ.get("DHAN_ORDER_WORKERS", "25"))
+    except ValueError:
+        configured = 25
+    return max(1, min(25, configured))
 
 
 @dataclass(frozen=True)
@@ -67,10 +77,12 @@ class DhanExecutionRuntime:
         self._positions:dict[str,Position]={}
         self._settings_cache:DeskSettings|None=None
         self._closed=threading.Event()
-        self._order_pool=(ThreadPoolExecutor(max_workers=8,
+        self._worker_errors:list[str]=[]
+        self._order_workers = _order_worker_count()
+        self._order_pool=(ThreadPoolExecutor(max_workers=self._order_workers,
             thread_name_prefix="dhan-v2-order") if async_orders else None)
         if self._order_pool is not None:
-            warmers=[self._order_pool.submit(lambda: None) for _ in range(8)]
+            warmers=[self._order_pool.submit(lambda: None) for _ in range(self._order_workers)]
             for future in warmers:
                 future.result(timeout=2)
 
@@ -127,10 +139,27 @@ class DhanExecutionRuntime:
             return {"status":"BLOCKED","reason":"runtime_stopping",
                     "intent_id":self._intent_id(kind,session,position_id or symbol)}
         intent_id=self._intent_id(kind,session,position_id or symbol)
-        self._order_pool.submit(self._submit, kind=kind, session=session,
+        future=self._order_pool.submit(self._submit, kind=kind, session=session,
             symbol=symbol, security_id=security_id, direction=direction,
             quantity=quantity, position_id=position_id, reason=reason)
+        future.add_done_callback(self._record_worker_failure)
         return {"status":"QUEUED","intent_id":intent_id}
+
+    def _record_worker_failure(self, future) -> None:
+        try:
+            error=future.exception()
+        except Exception as exc:
+            error=exc
+        if error is not None:
+            detail=type(error).__name__
+            with self._guard:
+                self._worker_errors.append(detail)
+                self._worker_errors=self._worker_errors[-20:]
+            logger.exception("Dhan order worker failed: %s", detail, exc_info=error)
+
+    def worker_errors(self) -> list[str]:
+        with self._guard:
+            return list(self._worker_errors)
 
     def _submit(self, *, kind:str, session:date, symbol:str, security_id:str,
                 direction:str, quantity:int, position_id:str|None=None,
@@ -280,4 +309,3 @@ class DhanExecutionRuntime:
         self._closed.set()
         if self._order_pool is not None:
             self._order_pool.shutdown(wait=True, cancel_futures=False)
-

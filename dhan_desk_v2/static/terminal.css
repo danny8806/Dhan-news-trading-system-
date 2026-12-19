@@ -300,8 +300,8 @@ td.num,th.num{text-align:right}
   color:#c8e3f0;font-size:9px;font-weight:850;cursor:pointer;list-style:none;
 }
 .settings-disclosure summary::-webkit-details-marker{display:none}
-.settings-disclosure summary:after{content:"+";color:#55d9bd;font-size:15px}
-.settings-disclosure[open] summary:after{content:"-"}
+.settings-disclosure summary:after{content:"＋";color:#55d9bd;font-size:15px}
+.settings-disclosure[open] summary:after{content:"−"}
 .summary-hint{margin-left:auto;color:#799c9e;font-size:7px;font-weight:700}
 .summary-hint b{display:none}
 .settings-disclosure form{padding:0 10px 10px}
@@ -565,4 +565,3 @@ td{font-size:11px;padding:10px}
   .topright{display:flex}
   .status{font-size:7px}
 }
-

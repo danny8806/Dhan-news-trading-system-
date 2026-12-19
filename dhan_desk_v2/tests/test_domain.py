@@ -51,4 +51,3 @@ def test_settings_reject_bad_modes_and_values():
         DeskSettings(trigger_mode="ANYTHING").validate()
     with pytest.raises(ValueError):
         DeskSettings(quantity=0).validate()
-
