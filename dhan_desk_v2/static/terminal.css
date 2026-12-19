@@ -295,7 +295,7 @@ input[type="search"]::-webkit-search-cancel-button{filter:invert(.6)}
 .locked-group.short .group-dot{background:var(--red)}
 .locked-group h3{margin:0;color:var(--text-2);font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
 .group-count{margin-left:auto;padding:1px 7px;border-radius:999px;background:rgba(146,164,184,.09);color:var(--muted);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}
-.locked-group .table-wrap{max-height:190px;border:0;border-radius:0;background:transparent}
+.locked-group .table-wrap{max-height:260px;border:0;border-radius:0;background:transparent;scrollbar-width:thin}
 .locked-group table{min-width:260px}
 .selection-meta{margin:13px 0 0;color:var(--muted-2);font-size:11.5px;line-height:1.55}
 

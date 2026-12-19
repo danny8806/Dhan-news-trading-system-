@@ -746,10 +746,18 @@ function syncSettingControls() {
   updateSettingsActionState(liveOn);
 }
 
+function settingsKey(settings) {
+  const saved = settings && typeof settings === "object" ? settings : {};
+  return JSON.stringify([
+    "capital_per_stock", "eod_time", "quantity", "size_mode",
+    "stop_mode", "stop_percent", "trigger_mode"
+  ].map(key => [key, saved[key] === undefined || saved[key] === null ? null : String(saved[key])]));
+}
+
 function renderSettings() {
   if (!state) return;
   const saved = state.settings || {};
-  const key = JSON.stringify(saved);
+  const key = settingsKey(saved);
   if (!settingsHydrated || !settingsDirty || key !== lastSettingsKey) {
     if (lastSettingsKey && key !== lastSettingsKey) notices.settings = null;
     hydrateSettingsForm(saved);
@@ -2003,7 +2011,7 @@ $("settingsForm").addEventListener("submit", async event => {
       body: JSON.stringify(validation.payload)
     });
     settingsDirty = false;
-    if (result.settings) lastSettingsKey = JSON.stringify(result.settings);
+    if (result.settings) lastSettingsKey = settingsKey(result.settings);
     if (result.saved) {
       setNotice("settings", "Settings saved and active for the next evaluation.", "success");
       toast("Strategy & risk settings saved.", "success");
