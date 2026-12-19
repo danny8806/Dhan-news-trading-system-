@@ -414,12 +414,39 @@ class PostgresLedger:
                     "VALUES (:day,'ORDER_INTENT',CAST(:detail AS jsonb))"),
                     {"day": day, "detail": json.dumps(event)})
 
-    def pending_intents(self, day:date) -> list[dict[str,Any]]:
+    def pending_intents(self, day: date | None = None) -> list[dict[str, Any]]:
+        """Return unresolved intents for reconciliation.
+
+        ``day`` is an optional session filter; callers reconciling across a
+        carried overnight position pass ``None`` so older-session intents are
+        not lost. Never-sent blocked intents are excluded so reconciliation
+        cannot bind an unrelated broker position to them.
+        """
+        query = ("SELECT intent_id,session_date,symbol,direction,payload,status,"
+                 "intent_type,position_id,correlation_id,security_id,quantity,"
+                 "broker_order_id FROM dhan_desk_v2.order_intents "
+                 "WHERE status NOT IN "
+                 "('FILLED','REJECTED','CANCELLED','BLOCKED_BEFORE_SEND','EXPIRED')")
+        params: dict[str, Any] = {}
+        if day is not None:
+            query += " AND session_date=:day"
+            params["day"] = day
         with self.engine.connect() as conn:
-            rows=conn.execute(text("SELECT intent_id,session_date,symbol,direction,payload,status,intent_type,position_id,correlation_id,security_id,quantity,broker_order_id FROM dhan_desk_v2.order_intents WHERE session_date=:day AND status NOT IN ('FILLED','REJECTED','CANCELLED')"),{"day":day}).mappings().all()
+            rows = conn.execute(text(query), params).mappings().all()
         return [dict(row) for row in rows]
 
     def record_order_update(self, day: date, update: dict[str, Any]) -> None:
+        """Annotate a live order intent without bypassing reconciliation.
+
+        Broker fill/progress updates are stored in the intent payload only:
+        the internal status must stay active/pending until broker books
+        reconciliation confirms the position or exit.  Terminal reject-type
+        updates are recorded directly, but a late update can never overwrite
+        a reconciled ``FILLED`` intent.  Matching is by broker order or
+        correlation id across sessions because next-day updates can refer to
+        a position/exit carried from a prior session; ``day`` is accepted for
+        API compatibility only.
+        """
         data = update.get("Data") if isinstance(update, dict) else None
         if not isinstance(data, dict):
             return
@@ -429,12 +456,32 @@ class PostgresLedger:
                      data.get("orderStatus") or data.get("OrderStatus") or "").upper()
         if not order_id or not status:
             return
+        correlation_id = str(data.get("correlationId") or
+                             data.get("CorrelationId") or "")
+        predicate = ("(broker_order_id=:order_id OR "
+                     "(:correlation_id <> '' AND correlation_id=:correlation_id))")
+        params = {"status": status, "order_id": order_id,
+                  "correlation_id": correlation_id,
+                  "detail": json.dumps({"order_update": data})}
         with self.engine.begin() as conn:
-            conn.execute(text("UPDATE dhan_desk_v2.order_intents SET status=CASE WHEN intent_type='EXIT' AND :status IN ('REJECTED','CANCELLED','EXPIRED') THEN 'EXIT_FAILED' ELSE :status END, broker_order_id=COALESCE(broker_order_id,:order_id), payload=payload || CAST(:detail AS jsonb), updated_at=now() WHERE session_date=:day AND (broker_order_id=:order_id OR correlation_id=:correlation_id)"),
-                         {"day": day, "status": status, "order_id": order_id,
-                          "correlation_id": str(data.get("correlationId") or
-                                                data.get("CorrelationId") or ""),
-                          "detail": json.dumps({"order_update": data})})
+            if status in {"REJECTED", "CANCELLED", "EXPIRED"}:
+                conn.execute(text(
+                    "UPDATE dhan_desk_v2.order_intents SET status=CASE "
+                    "WHEN status='FILLED' THEN status "
+                    "WHEN intent_type='EXIT' THEN 'EXIT_FAILED' "
+                    "ELSE :status END, "
+                    "broker_order_id=COALESCE(broker_order_id,:order_id), "
+                    "payload=payload || CAST(:detail AS jsonb), updated_at=now() "
+                    "WHERE " + predicate), params)
+            else:
+                # Keep the internal active status untouched for acknowledged,
+                # working, partial or fill updates until reconciliation proves
+                # the resulting position/exit from the broker books.
+                conn.execute(text(
+                    "UPDATE dhan_desk_v2.order_intents SET "
+                    "broker_order_id=COALESCE(broker_order_id,:order_id), "
+                    "payload=payload || CAST(:detail AS jsonb), updated_at=now() "
+                    "WHERE " + predicate), params)
 
     @staticmethod
     def _insert_fill(conn, *, fill_id: str, intent_id: str, session_date: date,
@@ -704,16 +751,21 @@ class PostgresLedger:
                 "updated_at=now() WHERE position_id=:position_id"),
                 {"position_id": position_id, "payload": json.dumps(payload)})
 
-    def open_positions(self, day: date):
+    def open_positions(self, day: date | None = None):
         from dhan_desk_v2.runtime import Position
+        query = "SELECT position_id,session_date,payload FROM dhan_desk_v2.positions"
+        params: dict[str, Any] = {}
+        if day is not None:
+            query += " WHERE session_date=:day"
+            params["day"] = day
         with self.engine.connect() as conn:
-            rows = conn.execute(text(
-                "SELECT position_id,payload FROM dhan_desk_v2.positions WHERE session_date=:day"),
-                {"day": day}).all()
+            rows = conn.execute(text(query), params).all()
         positions = []
-        for position_id, payload in rows:
+        for position_id, session_date, payload in rows:
             p = payload
-            positions.append(Position(position_id=position_id, session_date=day,
+            if isinstance(session_date, str):
+                session_date = date.fromisoformat(session_date)
+            positions.append(Position(position_id=position_id, session_date=session_date,
                 symbol=p["symbol"], security_id=p["security_id"], direction=p["direction"],
                 quantity=int(p["quantity"]),
                 average_fill=Decimal(str(p["average_fill"])),

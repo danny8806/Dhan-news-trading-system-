@@ -123,6 +123,64 @@ def _mapping_complete(selection, mapping) -> bool:
         value.isdecimal() and int(value) > 0 for value in security_ids)
 
 
+def _coerce_session_day(value, default: date) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value:
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            pass
+    return default
+
+
+def _augment_feed_mapping(db, mapping) -> tuple[dict, list[dict]]:
+    """Include carried open-position symbols in the runtime/feed mapping.
+
+    Open positions from earlier sessions remain live risk even when the new
+    session's CSV selected different symbols, so their security ids must stay
+    subscribed and mapped until broker reconciliation closes them.
+    """
+    augmented = {str(symbol): dict(row) for symbol, row in (mapping or {}).items()
+                 if isinstance(row, dict)}
+    used_ids = {str(row.get("security_id") or "") for row in augmented.values()}
+    extras: list[dict] = []
+    rows = _state_call(db, "list_positions", default=[])
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            symbol = str(row.get("symbol") or "")
+            security_id = str(row.get("security_id") or "").strip()
+            if (not symbol or symbol in augmented
+                    or not security_id.isdecimal() or int(security_id) <= 0
+                    or security_id in used_ids):
+                continue
+            augmented[symbol] = {"symbol": symbol, "security_id": security_id}
+            used_ids.add(security_id)
+            direction = str(row.get("direction") or "LONG").upper()
+            extras.append({"symbol": symbol,
+                           "direction": direction if direction in {"LONG", "SHORT"} else "LONG"})
+    return augmented, extras
+
+
+def _apply_session_configuration(db, day: date, selection, mapping, ranges) -> None:
+    augmented_mapping, extras = _augment_feed_mapping(db, mapping)
+    if execution_runtime:
+        execution_runtime.load_session(day, selection, augmented_mapping, ranges)
+    if session_coordinator and augmented_mapping:
+        feed_selection = [dict(row) for row in (selection or [])
+                          if isinstance(row, dict)]
+        selected = {str(row.get("symbol") or "") for row in feed_selection}
+        for row in extras:
+            if row["symbol"] not in selected:
+                feed_selection.append(dict(row))
+                selected.add(row["symbol"])
+        session_coordinator.configure(day, feed_selection, augmented_mapping)
+
+
 def load_universe() -> set[str]:
     path = Path(os.environ.get("DHAN_MIS_UNIVERSE_FILE", "") or
                 PROJECT_ROOT / "data" / "dhan_mis_symbols.txt")
@@ -185,9 +243,8 @@ def ensure_runtime_components() -> bool:
             day = current_day()
             selection = saved.get("selection") or []
             mapping = saved["mapping"]
-            execution_runtime.load_session(day, selection, mapping,
-                                           ledger.opening_ranges(day))
-            session_coordinator.configure(day, selection, mapping)
+            _apply_session_configuration(ledger, day, selection, mapping,
+                                         ledger.opening_ranges(day))
         except Exception as exc:
             # The service remains available; the next mapping refresh can retry.
             log_event(logger, logging.ERROR, "dhan.startup", stage="session_restore",
@@ -240,7 +297,7 @@ def _on_order_update(payload: dict) -> None:
     # Dhan can also emit an order_alert with incomplete Data around exit and
     # trigger transitions; never discard that signal because it may be the
     # only indication that the local state needs a REST reconciliation.
-    if status == "TRADED":
+    if status in {"TRADED", "FILLED", "PART_TRADED", "PARTIALLY_FILLED"}:
         try:
             reconcile_broker_books()
         except Exception as exc:
@@ -545,16 +602,26 @@ def reconcile_broker_books() -> None:
         except (TypeError, ValueError):
             continue
     open_positions = getattr(ledger, "open_positions", None)
-    local_positions = ({position.position_id: position for position in open_positions(day)}
+    local_positions = ({position.position_id: position
+                        for position in open_positions(None)}
                        if open_positions else {})
-    ranges=ledger.opening_ranges(day)
+    ranges_by_day = {day: ledger.opening_ranges(day)}
+
+    def _ranges_for(intent_day: date):
+        if intent_day not in ranges_by_day:
+            ranges_by_day[intent_day] = ledger.opening_ranges(intent_day) or {}
+        return ranges_by_day[intent_day]
+
     settle_exit = getattr(ledger, "settle_position_exit", None)
-    for intent in ledger.pending_intents(day):
+    for intent in ledger.pending_intents(None):
         try:
+            intent_day = _coerce_session_day(intent.get("session_date"), day)
+            intent_status = str(intent.get("status") or "").upper()
             correlation=str(intent.get("correlation_id") or "")
             broker_order=str(intent.get("broker_order_id") or "")
-            order=next((row for row in orders if str(_book_value(row, "orderId", "OrderId", "orderNo", "OrderNo", "order_id", default="")) == broker_order
-                        or str(_book_value(row, "correlationId", "CorrelationId", "correlation_id", default="")) == correlation),None)
+            order=next((row for row in orders if
+                        (broker_order and str(_book_value(row, "orderId", "OrderId", "orderNo", "OrderNo", "order_id", default="")) == broker_order)
+                        or (correlation and str(_book_value(row, "correlationId", "CorrelationId", "correlation_id", default="")) == correlation)),None)
             status=str(_book_value(order or {}, "orderStatus", "OrderStatus", "status", "Status", default="").upper())
             if intent.get("intent_type")=="EXIT":
                 position_id=intent.get("position_id")
@@ -610,6 +677,9 @@ def reconcile_broker_books() -> None:
             if status in {"REJECTED","CANCELLED","EXPIRED"}:
                 ledger.update_intent(intent["intent_id"],status,{"broker_status":status})
                 continue
+            if intent_status in {"BLOCKED_BEFORE_SEND", "RESERVED"}:
+                # Never-sent intents must never bind an unrelated broker position.
+                continue
             broker_position=position_by_security.get(str(intent.get("security_id")))
             if not broker_position:
                 continue
@@ -618,15 +688,15 @@ def reconcile_broker_books() -> None:
             average=(_book_value(broker_position, "buyAvg", "BuyAvg") if direction=="LONG" else
                      _book_value(broker_position, "sellAvg", "SellAvg"))
             average=average or _book_value(broker_position, "costPrice", "CostPrice", "averagePrice", "AveragePrice")
-            opening=ranges.get(intent["symbol"])
+            opening=_ranges_for(intent_day).get(intent["symbol"])
             if not net or average is None or not opening:
                 continue
             position_id=str(_book_value(broker_position, "positionId", "PositionId", default=None) or
-                            f"{day.isoformat()}-{intent['symbol']}-{intent['intent_id'][:12]}")
+                            f"{intent_day.isoformat()}-{intent['symbol']}-{intent['intent_id'][:12]}")
             target_quantity=int(intent.get("quantity") or 0)
             fill_status="FILLED" if target_quantity and abs(net) >= target_quantity else "PARTIAL"
             execution_runtime.confirm_fill(intent_id=intent["intent_id"],position_id=position_id,
-                session_date=day,symbol=intent["symbol"],security_id=str(intent["security_id"]),
+                session_date=intent_day,symbol=intent["symbol"],security_id=str(intent["security_id"]),
                 direction=direction,quantity=abs(net),average_fill=Decimal(str(average)),
                 opening_high=Decimal(str(opening["high"])),opening_low=Decimal(str(opening["low"])),
                 intent_status=fill_status,
@@ -774,7 +844,7 @@ def runtime_worker() -> None:
             feed_state = session_coordinator.feed_state if session_coordinator else "NOT_CONFIGURED"
             if feed_state != "CONNECTED" and time.monotonic() - last_fallback_poll >= 1.05:
                 try:
-                    positions = ledger.open_positions(current_day())
+                    positions = ledger.open_positions(None)
                     ids = [position.security_id for position in positions if position.quantity]
                     if ids:
                         last_fallback_poll = time.monotonic()
@@ -1002,7 +1072,9 @@ def _ticks_payload(db, day: date, now: datetime) -> dict[str, dict]:
 
 
 def _positions_payload(db, day: date, ticks: dict[str, dict], now: datetime) -> list[dict]:
-    rows = _state_call(db, "list_positions", day, default=[])
+    # Every row in the positions table is live open risk, including positions
+    # carried from an earlier session; the dashboard must never hide them.
+    rows = _state_call(db, "list_positions", default=[])
     if not isinstance(rows, list):
         return []
     stale_limit = _configured_tick_stale_seconds()
@@ -1405,11 +1477,9 @@ async def lock_csv(request: Request):
                  for symbol,row in mapping.items()}
         mapping_digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         db.save_mapping(current_day(),payload,mapping_digest)
-        if execution_runtime:
-            execution_runtime.load_session(current_day(),selection,payload,
-                db.opening_ranges(current_day()))
-        if session_coordinator and payload:
-            session_coordinator.configure(current_day(),selection,payload)
+        if execution_runtime or session_coordinator:
+            _apply_session_configuration(db, current_day(), selection, payload,
+                                         db.opening_ranges(current_day()))
         mapped=_mapping_complete(selection, payload)
     except Exception as exc:
         mapping_error=type(exc).__name__
@@ -1480,11 +1550,9 @@ def refresh_mapping():
                  for symbol,row in mapping.items()}
         digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         db.save_mapping(current_day(),payload,digest)
-        if execution_runtime:
-            execution_runtime.load_session(current_day(),current["selection"],payload,
-                db.opening_ranges(current_day()))
-        if session_coordinator and payload:
-            session_coordinator.configure(current_day(),current["selection"],payload)
+        if execution_runtime or session_coordinator:
+            _apply_session_configuration(db, current_day(), current["selection"],
+                                         payload, db.opening_ranges(current_day()))
     except ValueError as exc:
         log_event(logger, logging.WARNING, "dhan.mapping", stage="mapping_refresh",
                   error=exc, retry_count=0, final_outcome="BLOCKED")
@@ -1534,7 +1602,7 @@ def put_settings(body: SettingsBody):
 def close_open_position(position_id: str):
     db = _ledger()
     day = current_day()
-    rows = _state_call(db, "list_positions", day, default=[])
+    rows = _state_call(db, "list_positions", default=[])
     target = next((dict(row) for row in rows
                    if isinstance(row, dict) and str(row.get("position_id")) == position_id), None)
     if target is None:

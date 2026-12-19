@@ -126,6 +126,24 @@ class DhanExecutionRuntime:
             by_id[security_id] = str(symbol)
         return cleaned, by_id
 
+    def _include_position_mappings(self, positions) -> None:
+        """Keep carried positions addressable by ticks even off-selection.
+
+        Open positions are live risk carried across sessions; their symbol and
+        security id must remain mapped for stop/EOD evaluation and manual
+        close even after the new session configured a different CSV list.
+        Caller must hold ``self._guard``.
+        """
+        for position in positions:
+            symbol = str(getattr(position, "symbol", "") or "")
+            security_id = str(getattr(position, "security_id", "") or "").strip()
+            if not symbol or not security_id:
+                continue
+            if security_id not in self._mapping_by_id:
+                self._mapping_by_id[security_id] = symbol
+            if symbol not in self._mappings:
+                self._mappings[symbol] = {"symbol": symbol, "security_id": security_id}
+
     def load_session(self, session_date:date, signals:list[dict], mappings:dict,
                      opening_ranges:dict[str,dict]|None=None) -> None:
         cleaned_mappings, mapping_by_id = self._validated_mapping_by_id(mappings)
@@ -134,7 +152,12 @@ class DhanExecutionRuntime:
             self._mappings=cleaned_mappings
             self._mapping_by_id=mapping_by_id
             self._ranges=dict(opening_ranges or {})
-            self._positions={p.symbol:p for p in self.store.open_positions(session_date)}
+            # ``None`` asks the ledger for every open position, including one
+            # carried overnight from an earlier session that has not been
+            # reconciled away yet.
+            positions=list(self.store.open_positions(None))
+            self._include_position_mappings(positions)
+            self._positions={p.symbol:p for p in positions}
             self._settings_cache=None
             self._previous.clear()
             self._last_tick_meta.clear()
@@ -206,9 +229,9 @@ class DhanExecutionRuntime:
     def refresh_positions(self) -> None:
         """Refresh the hot position cache after broker-book reconciliation."""
         with self._guard:
-            session=getattr(self,"_session_date",None)
-            if session is not None:
-                self._positions={p.symbol:p for p in self.store.open_positions(session)}
+            positions=list(self.store.open_positions(None))
+            self._include_position_mappings(positions)
+            self._positions={p.symbol:p for p in positions}
 
     def _settings(self) -> DeskSettings:
         if self._settings_cache is None:
@@ -367,9 +390,15 @@ class DhanExecutionRuntime:
                           stage="broker_order", error=exc, retry_count=attempt,
                           final_outcome="SUBMISSION_UNKNOWN", intent_type=kind)
                 return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id,"attempts":attempt}
-            order_id=str(result.get("orderId") or result.get("order_id") or "") if isinstance(result,dict) else ""
-            status=str(result.get("orderStatus") or result.get("status") or "").upper() if isinstance(result,dict) else ""
-            if not order_id and status in {"REJECTED","FAILED"}:
+            order_id = ""
+            status = ""
+            if isinstance(result, dict):
+                raw_order_id = result.get("orderId") or result.get("order_id") or ""
+                if (isinstance(raw_order_id, (str, int))
+                        and not isinstance(raw_order_id, bool)):
+                    order_id = str(raw_order_id).strip()
+                status = str(result.get("orderStatus") or result.get("status") or "").upper()
+            if status in {"REJECTED", "FAILED"}:
                 if attempt < attempts:
                     self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
                     self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
@@ -536,8 +565,7 @@ class DhanExecutionRuntime:
         now=self.clock().astimezone(IST)
         try:
             with self._guard:
-                session=getattr(self,"_session_date",None)
-                if session is None or now.time()<time.fromisoformat(self._settings().eod_time):
+                if now.time()<time.fromisoformat(self._settings().eod_time):
                     return []
                 positions=list(self._positions.values())
         except Exception as exc:
@@ -602,13 +630,26 @@ class DhanExecutionRuntime:
                      symbol:str, security_id:str, direction:str, quantity:int,
                      average_fill:Decimal, opening_high:Decimal, opening_low:Decimal,
                      intent_status:str = "FILLED", intent_detail:dict | None = None) -> Position:
-        if quantity<=0 or average_fill<=0 or direction not in {"LONG","SHORT"}:
+        def positive_finite(value) -> Decimal | None:
+            try:
+                parsed = (value if isinstance(value, Decimal)
+                          else Decimal(str(value)))
+            except (InvalidOperation, TypeError, ValueError):
+                return None
+            return parsed if parsed.is_finite() and parsed > 0 else None
+
+        fill = positive_finite(average_fill)
+        high = positive_finite(opening_high)
+        low = positive_finite(opening_low)
+        if (not isinstance(quantity, int) or isinstance(quantity, bool)
+                or quantity <= 0 or direction not in {"LONG", "SHORT"}
+                or fill is None or high is None or low is None or high <= low):
             raise ValueError("Only broker-confirmed positive fills can create a position")
         settings=self._settings()
-        stop=stop_price(direction=direction,fill=average_fill,mode=settings.stop_mode,
-            percent=settings.stop_percent,orb_high=opening_high,orb_low=opening_low)
+        stop=stop_price(direction=direction,fill=fill,mode=settings.stop_mode,
+            percent=settings.stop_percent,orb_high=high,orb_low=low)
         position=Position(position_id,session_date,symbol,security_id,direction,quantity,
-            average_fill,opening_high,opening_low,stop)
+            fill,high,low,stop)
         self.store.confirm_position(intent_id,position)
         if intent_status != "FILLED":
             self.store.update_intent(intent_id, intent_status,
