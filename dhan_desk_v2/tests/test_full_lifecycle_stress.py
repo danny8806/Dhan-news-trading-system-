@@ -30,7 +30,7 @@ def ready(**overrides):
     checks = {key: True for key in (
         "dhan_authenticated", "ledger_healthy", "mapping_fresh",
         "opening_candle_complete", "market_feed_fresh", "market_window",
-        "live_switch",
+        "order_update_connected", "live_switch",
     )}
     checks.update(overrides)
     return checks

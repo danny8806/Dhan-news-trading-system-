@@ -71,8 +71,11 @@ class DeskSettings:
             raise ValueError("unsupported stop mode")
         if not self.stop_percent.is_finite() or not Decimal("0.1") <= self.stop_percent <= Decimal("20"):
             raise ValueError("stop_percent must be between 0.1 and 20")
-        if not re.fullmatch(r"(?:09|1[0-4]):[0-5][0-9]|15:00", self.eod_time):
-            raise ValueError("eod_time must be between 09:00 and 15:00 IST")
+        # An EOD exit before the opening candle can complete is an operator
+        # configuration error.  Allow a short post-close grace period because
+        # the exit path is broker/API driven and must not depend on a tick.
+        if not re.fullmatch(r"(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:[0-2][0-9]|15:30)", self.eod_time):
+            raise ValueError("eod_time must be between 09:17 and 15:30 IST")
         return self
 
 

@@ -6,7 +6,7 @@ A Dhan NSE-equity ORB execution service with PostgreSQL persistence, automatic D
 
 `startup → PostgreSQL schema → Dhan login/token refresh → MIS universe → CSV selection → partial instrument mapping → per-symbol feed → completed 09:15 candle → ORB tick → durable order intent → Dhan order → broker-book reconciliation → position → stop/EOD exit`
 
-Each symbol is isolated. A missing mapping, stale candle, rejected order, or reconciliation error for one symbol does not block another symbol.
+Every selected symbol must have an exact mapping before the session can be armed. After that gate passes, a stale candle, rejected order, or reconciliation error for one symbol does not block another symbol.
 
 ## Local verification
 

@@ -48,13 +48,33 @@ runtime_thread: threading.Thread | None = None
 stop_auth = threading.Event()
 stop_runtime = threading.Event()
 last_fallback_poll = 0.0
+last_book_recovery_poll = 0.0
 login_attempts: dict[str, list[float]] = {}
 login_attempts_lock = threading.Lock()
 
 
 def current_day() -> date:
     now = datetime.now(IST)
-    return (now - timedelta(days=1)).date() if now.time() < day_time(7, 0) else now.date()
+    day = (now - timedelta(days=1)).date() if now.time() < day_time(7, 0) else now.date()
+    # Calendar days are not trading sessions.  In particular, Monday before
+    # 07:00 must use Friday, and weekend dashboards must not create a new
+    # Saturday/Sunday session that can accidentally receive selections.
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+def _mapping_complete(selection, mapping) -> bool:
+    selected = {str(row.get("symbol", "")).upper() for row in (selection or [])
+                if isinstance(row, dict)}
+    mapped = {str(symbol).upper() for symbol in (mapping or {})}
+    if not selected or selected != mapped:
+        return False
+    rows = list((mapping or {}).values())
+    security_ids = [str(row.get("security_id", "")) for row in rows
+                    if isinstance(row, dict)]
+    return len(rows) == len(security_ids) == len(set(security_ids)) and all(
+        value.isdecimal() and int(value) > 0 for value in security_ids)
 
 
 def load_universe() -> set[str]:
@@ -144,9 +164,11 @@ def _on_order_update(payload: dict) -> None:
             recorder(current_day(), payload)
         except Exception:
             pass
-    # A TRADED event is the trigger to fetch the authoritative position book;
-    # this is event-driven and avoids polling the order/position APIs.
-    if status == "TRADED":
+    # A TRADED event is the trigger to fetch the authoritative position book.
+    # Dhan can also emit an order_alert with incomplete Data around exit and
+    # trigger transitions; never discard that signal because it may be the
+    # only indication that the local state needs a REST reconciliation.
+    if status == "TRADED" or not isinstance(data, dict) or not status:
         try:
             reconcile_broker_books()
         except Exception:
@@ -196,7 +218,10 @@ def runtime_settings() -> DeskSettings:
 
 def runtime_readiness() -> dict[str, bool]:
     day = current_day()
-    current = ledger.session(day) if ledger else {}
+    try:
+        current = ledger.session(day) if ledger else {}
+    except Exception:
+        current = {}
     selection = current.get("selection") or []
     mapping = current.get("mapping") or {}
     try:
@@ -208,7 +233,10 @@ def runtime_readiness() -> dict[str, bool]:
     except Exception:
         live_switch = False
     opening_ranges = getattr(ledger, "opening_ranges", None)
-    ranges = opening_ranges(day) if ledger and mapping and opening_ranges else {}
+    try:
+        ranges = opening_ranges(day) if ledger and mapping and opening_ranges else {}
+    except Exception:
+        ranges = {}
     feed_snapshot = session_coordinator.snapshot() if session_coordinator else {}
     feed_age = feed_snapshot.get("last_tick_age_seconds")
     now_minutes = datetime.now(IST).hour * 60 + datetime.now(IST).minute
@@ -218,11 +246,13 @@ def runtime_readiness() -> dict[str, bool]:
     return {
         "dhan_authenticated": bool(dhan and dhan.authenticated),
         "ledger_healthy": ledger_ok,
-        "mapping_fresh": bool(current.get("locked") and mapping),
-        "opening_candle_complete": bool(mapping and
+        "mapping_fresh": bool(current.get("locked") and
+                               _mapping_complete(selection, mapping)),
+        "opening_candle_complete": bool(_mapping_complete(selection, mapping) and
                                          all(symbol in ranges for symbol in mapping)),
         "market_feed_fresh": feed_ok,
         "market_window": in_entry_window,
+        "order_update_connected": order_update_state == "CONNECTED",
         "live_switch": live_switch,
     }
 
@@ -336,7 +366,7 @@ def reconcile_broker_books() -> None:
 
 def runtime_worker() -> None:
     """Run EOD exits and the REST stop fallback without blocking the feed."""
-    global last_fallback_poll
+    global last_fallback_poll, last_book_recovery_poll
     while not stop_runtime.wait(1.0):
         if execution_runtime is None or ledger is None or dhan is None:
             continue
@@ -344,6 +374,16 @@ def runtime_worker() -> None:
             execution_runtime.on_timer()
         except Exception:
             pass
+        # The order WebSocket is authoritative during normal operation.  If
+        # it is disconnected, periodically recover missed order/fill/position
+        # transitions from the broker books.  This is deliberately not a
+        # competing normal-mode poll and is paced by Dhan's non-trading bucket.
+        if order_update_state != "CONNECTED" and time.monotonic() - last_book_recovery_poll >= 5.0:
+            try:
+                last_book_recovery_poll = time.monotonic()
+                reconcile_broker_books()
+            except Exception:
+                pass
         # If the WebSocket is unavailable, protect existing positions with a
         # throttled batched REST LTP snapshot. This is an exit/stop fallback;
         # it is never used to authorize a new entry.
@@ -573,7 +613,12 @@ async def lock_csv(request: Request):
                 db.opening_ranges(current_day()))
         if session_coordinator:
             session_coordinator.configure(current_day(),selection,payload)
-        mapped=bool(mapping)
+        mapped=_mapping_complete(selection, payload)
+        if not mapped:
+            # Keep the diagnostic partial mapping in the ledger, but never
+            # start a feed or runtime session that silently omits symbols.
+            if session_coordinator:
+                session_coordinator.clear_selection()
     except Exception as exc:
         mapping_error=type(exc).__name__
     return {"locked": True, "sha256": digest, "selection": selection,
@@ -628,7 +673,7 @@ def refresh_mapping():
         if execution_runtime:
             execution_runtime.load_session(current_day(),current["selection"],payload,
                 db.opening_ranges(current_day()))
-        if session_coordinator:
+        if session_coordinator and _mapping_complete(current["selection"], payload):
             session_coordinator.configure(current_day(),current["selection"],payload)
     except Exception as exc:
         raise HTTPException(503,"Dhan mapping refresh failed: "+type(exc).__name__) from None

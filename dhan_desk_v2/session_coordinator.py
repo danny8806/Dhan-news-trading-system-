@@ -63,8 +63,12 @@ class DhanSessionCoordinator:
 
     def configure(self, session_date:date, selection:list[dict], mapping:dict[str,dict]) -> None:
         selected = {x["symbol"] for x in selection}
-        if not selection or not mapping or not set(mapping) <= selected:
-            raise ValueError("At least one exact Dhan mapping is required before feed subscription")
+        if not selection or not mapping or set(mapping) != selected:
+            raise ValueError("Every selected symbol must have an exact Dhan mapping before feed subscription")
+        security_ids = [str(row.get("security_id", "")) for row in mapping.values()]
+        if (len(security_ids) != len(set(security_ids)) or
+                any(not value.isdecimal() or int(value) <= 0 for value in security_ids)):
+            raise ValueError("Dhan mappings must contain unique positive security IDs")
         with self._guard:
             previous=(self._session_date,self._selection,self._mapping,self._accept_ticks)
             self._accept_ticks=False

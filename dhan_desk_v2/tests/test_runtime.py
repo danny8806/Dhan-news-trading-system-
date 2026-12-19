@@ -54,7 +54,7 @@ def ready(**overrides):
     result={key:True for key in (
         "research_complete","dhan_authenticated","account_bound","trading_ip_verified",
         "ledger_healthy","mapping_fresh","opening_candle_complete","market_feed_fresh",
-        "broker_books_fresh","market_window","live_switch")}
+        "broker_books_fresh","market_window","order_update_connected","live_switch")}
     result.update(overrides)
     return result
 

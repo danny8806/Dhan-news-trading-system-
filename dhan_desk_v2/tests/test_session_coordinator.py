@@ -1,5 +1,6 @@
 import threading
 import time
+import pytest
 from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -51,14 +52,14 @@ def test_danny_market_tick_window_is_applied_to_dhan_ticks():
     assert ledger.saved==[]
 
 
-def test_partial_mapping_starts_feed_for_valid_symbols_only():
+def test_partial_mapping_is_rejected_instead_of_subscribing_a_subset():
     day=date(2026,12,18)
     coordinator=DhanSessionCoordinator(api=Api(),ledger=Ledger(),feed_factory=Feed)
-    coordinator.configure(day,
-        [{"symbol":"ABC","direction":"LONG"},{"symbol":"BAD","direction":"SHORT"}],
-        {"ABC":{"security_id":"12345"}})
-    assert coordinator._mapping == {"ABC":{"security_id":"12345"}}
-    coordinator.clear_selection()
+    with pytest.raises(ValueError, match="Every selected symbol"):
+        coordinator.configure(day,
+            [{"symbol":"ABC","direction":"LONG"},{"symbol":"BAD","direction":"SHORT"}],
+            {"ABC":{"security_id":"12345"}})
+    assert coordinator._mapping == {}
 
 
 def test_mapping_refresh_stops_old_candle_worker_before_replacing_it():

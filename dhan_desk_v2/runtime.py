@@ -24,7 +24,8 @@ ENTRY_WINDOW_END=time(9,30)
 # Network/IP allow-list and research/account-book freshness checks were never
 # implemented by the application and therefore must not be advertised as gates.
 REQUIRED_ENTRY_GATES=("dhan_authenticated","ledger_healthy","mapping_fresh",
-    "opening_candle_complete","market_feed_fresh","market_window","live_switch")
+    "opening_candle_complete","market_feed_fresh","market_window",
+    "order_update_connected","live_switch")
 REQUIRED_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 REQUIRED_EOD_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 ENTRY_MAX_ATTEMPTS=2
