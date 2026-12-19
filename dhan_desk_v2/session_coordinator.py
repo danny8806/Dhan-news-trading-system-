@@ -64,12 +64,8 @@ class DhanSessionCoordinator:
 
     def configure(self, session_date:date, selection:list[dict], mapping:dict[str,dict]) -> None:
         selected = {x["symbol"] for x in selection}
-        if not selection or not mapping or set(mapping) != selected:
-            raise ValueError("Every selected symbol must have an exact Dhan mapping before feed subscription")
-        security_ids = [str(row.get("security_id", "")) for row in mapping.values()]
-        if (len(security_ids) != len(set(security_ids)) or
-                any(not value.isdecimal() or int(value) <= 0 for value in security_ids)):
-            raise ValueError("Dhan mappings must contain unique positive security IDs")
+        if not selection or not mapping or not set(mapping) <= selected:
+            raise ValueError("At least one exact Dhan mapping is required before feed subscription")
         with self._guard:
             previous=(self._session_date,self._selection,self._mapping,self._accept_ticks)
             self._accept_ticks=False
@@ -213,7 +209,7 @@ class DhanSessionCoordinator:
         age=None if last_tick is None else max(0.0,(now.astimezone(ZoneInfo("UTC"))-last_tick).total_seconds())
         return {"state":self.feed_state,"subscribed_symbols":len(mapping),
                 "mapped_at":None if day is None else day.isoformat(),
-                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15–15:00 IST",
+                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15-15:00 IST",
                 "opening_candle_ready_after":"09:16 IST","last_tick":None if last_tick is None else last_tick.isoformat(),
                 "last_tick_age_seconds":age}
 
@@ -246,3 +242,4 @@ class DhanSessionCoordinator:
         if self._candle_thread and self._candle_thread.is_alive():
             self._candle_thread.join(timeout=2)
         self._candle_pool.shutdown(wait=True, cancel_futures=True)
+
