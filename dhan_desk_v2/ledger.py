@@ -46,6 +46,7 @@ class PostgresLedger:
             "CREATE TABLE IF NOT EXISTS dhan_desk_v2.opening_ranges (session_date DATE NOT NULL, symbol TEXT NOT NULL, security_id TEXT NOT NULL, payload JSONB NOT NULL, saved_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(session_date,symbol))",
             "CREATE TABLE IF NOT EXISTS dhan_desk_v2.latest_ticks (session_date DATE NOT NULL, symbol TEXT NOT NULL, security_id TEXT NOT NULL, price NUMERIC NOT NULL, exchange_at TIMESTAMPTZ NOT NULL, received_at TIMESTAMPTZ NOT NULL, feed_generation INTEGER NOT NULL, PRIMARY KEY(session_date,symbol))",
             "CREATE TABLE IF NOT EXISTS dhan_desk_v2.broker_books (session_date DATE PRIMARY KEY, payload JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+            "CREATE TABLE IF NOT EXISTS dhan_desk_v2.session_resets (session_date DATE PRIMARY KEY, reset_at TIMESTAMPTZ NOT NULL, outcome TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())",
         ]
         with self.engine.begin() as conn:
             for statement in statements:
@@ -141,6 +142,43 @@ class PostgresLedger:
             conn.execute(text("UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() WHERE session_date=:day"),{"day":day})
             conn.execute(text("INSERT INTO dhan_desk_v2.events (session_date,event_type,detail) VALUES (:day,'SELECTION_RESET','{}'::jsonb)"),{"day":day})
             return True
+
+    def scheduled_reset_selection(self, day: date, reset_at: datetime) -> str:
+        """Idempotently clear one session's active selection for maintenance."""
+        with self.engine.begin() as conn:
+            self._assert_selection_change_allowed(conn, day)
+            marker = conn.execute(text(
+                "SELECT outcome FROM dhan_desk_v2.session_resets "
+                "WHERE session_date=:day FOR UPDATE"), {"day": day}).scalar()
+            if marker:
+                return str(marker)
+            conn.execute(text(
+                "INSERT INTO dhan_desk_v2.sessions (session_date) VALUES (:day) "
+                "ON CONFLICT (session_date) DO NOTHING"), {"day": day})
+            row = conn.execute(text(
+                "SELECT updated_at FROM dhan_desk_v2.sessions "
+                "WHERE session_date=:day FOR UPDATE"), {"day": day}).first()
+            if row and row[0] and row[0] > reset_at:
+                outcome = "SKIPPED_NEWER_SELECTION"
+            elif self._has_order_activity(conn, day):
+                raise ValueError("Scheduled reset blocked by order activity or an open position")
+            else:
+                conn.execute(text(
+                    "UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,"
+                    "locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() "
+                    "WHERE session_date=:day"), {"day": day})
+                outcome = "RESET"
+            conn.execute(text(
+                "INSERT INTO dhan_desk_v2.session_resets(session_date,reset_at,outcome) "
+                "VALUES (:day,:reset_at,:outcome)"),
+                {"day": day, "reset_at": reset_at, "outcome": outcome})
+            conn.execute(text(
+                "INSERT INTO dhan_desk_v2.events(session_date,event_type,detail) "
+                "VALUES (:day,:event,CAST(:detail AS jsonb))"),
+                {"day": day,
+                 "event": "SELECTION_RESET_SKIPPED" if outcome != "RESET" else "SELECTION_RESET",
+                 "detail": json.dumps({"scheduled": True, "outcome": outcome})})
+            return outcome
 
     def save_mapping(self, day:date, mapping:dict[str,dict], digest:str) -> None:
         with self.engine.begin() as conn:

@@ -100,6 +100,19 @@ class DhanExecutionRuntime:
             self._last_tick_meta.clear()
             self._session_date=session_date
 
+    def reset_session(self, session_date: date) -> None:
+        """Drop only active in-memory state for a new session."""
+        with self._guard:
+            self._signals.clear()
+            self._mappings.clear()
+            self._mapping_by_id.clear()
+            self._ranges.clear()
+            self._previous.clear()
+            self._last_tick_meta.clear()
+            self._positions.clear()
+            self._settings_cache = None
+            self._session_date = session_date
+
     def set_opening_range(self, symbol:str, opening_range:dict) -> None:
         """Publish one validated opening range without resetting tick state."""
         with self._guard:
@@ -314,4 +327,3 @@ class DhanExecutionRuntime:
         self._closed.set()
         if self._order_pool is not None:
             self._order_pool.shutdown(wait=True, cancel_futures=False)
-

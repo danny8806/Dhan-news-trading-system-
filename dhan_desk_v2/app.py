@@ -48,12 +48,14 @@ auth_thread: threading.Thread | None = None
 runtime_thread: threading.Thread | None = None
 stop_auth = threading.Event()
 stop_runtime = threading.Event()
+stop_maintenance = threading.Event()
 last_fallback_poll = 0.0
 last_book_recovery_poll = 0.0
 last_broker_books_monotonic = 0.0
 last_broker_books_error: str | None = None
 login_attempts: dict[str, list[float]] = {}
 login_attempts_lock = threading.Lock()
+maintenance_thread: threading.Thread | None = None
 
 
 def current_day() -> date:
@@ -63,6 +65,25 @@ def current_day() -> date:
     # 07:00 must use Friday, and weekend dashboards must not create a new
     # Saturday/Sunday session that can accidentally receive selections.
     return previous_regular_session(day)
+
+
+def _next_regular_session(day: date) -> date:
+    candidate = day + timedelta(days=1)
+    while not is_regular_session(candidate):
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def scheduled_reset_target(now: datetime):
+    """Return the scheduled target, reset timestamp, and phase for an IST time."""
+    now = now.astimezone(IST)
+    if now.time() >= day_time(19, 0):
+        target = _next_regular_session(now.date())
+        return target, datetime.combine(target, day_time(7, 0), IST), "EVENING"
+    if day_time(7, 0) <= now.time() < day_time(9, 15):
+        target = current_day()
+        return target, datetime.combine(target, day_time(7, 0), IST), "MORNING_FALLBACK"
+    return None
 
 
 def _mapping_complete(selection, mapping) -> bool:
@@ -412,6 +433,34 @@ def reconcile_broker_books() -> None:
         refresh_positions()
 
 
+def scheduled_session_maintenance() -> None:
+    """Reset active session state at 19:00, with a 07:00 fallback."""
+    last_attempt_at = 0.0
+    last_key = None
+    while not stop_maintenance.wait(1.0):
+        if ledger is None:
+            continue
+        target_info = scheduled_reset_target(datetime.now(IST))
+        if target_info is None:
+            continue
+        target, reset_at, phase = target_info
+        key = (target, phase)
+        if key == last_key and time.monotonic() - last_attempt_at < 60.0:
+            continue
+        last_key = key
+        last_attempt_at = time.monotonic()
+        try:
+            outcome = ledger.scheduled_reset_selection(target, reset_at)
+            if outcome == "RESET" and target == current_day():
+                if session_coordinator:
+                    session_coordinator.clear_selection()
+                if execution_runtime:
+                    execution_runtime.reset_session(target)
+        except Exception:
+            # A transient DB/live-switch problem is retried on the next minute.
+            continue
+
+
 def runtime_worker() -> None:
     """Run EOD exits and the REST stop fallback without blocking the feed."""
     global last_fallback_poll, last_book_recovery_poll
@@ -452,7 +501,7 @@ def runtime_worker() -> None:
 
 
 def startup() -> None:
-    global ledger, dhan, auth_thread, runtime_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state, last_broker_books_monotonic, last_broker_books_error
+    global ledger, dhan, auth_thread, runtime_thread, maintenance_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state, last_broker_books_monotonic, last_broker_books_error
     session_coordinator = None
     execution_runtime = None
     order_update_supervisor = None
@@ -466,6 +515,7 @@ def startup() -> None:
     ledger = PostgresLedger(database_url)
     ledger.initialize()
     stop_auth.clear()
+    stop_maintenance.clear()
     try:
         dhan = DhanApi.from_environment()
     except ValueError:
@@ -476,17 +526,23 @@ def startup() -> None:
     stop_runtime.clear()
     runtime_thread = threading.Thread(target=runtime_worker, name="dhan-v2-runtime", daemon=True)
     runtime_thread.start()
+    maintenance_thread = threading.Thread(target=scheduled_session_maintenance,
+                                          name="dhan-v2-session-maintenance", daemon=True)
+    maintenance_thread.start()
 
 
 def shutdown() -> None:
     stop_runtime.set()
     stop_auth.set()
+    stop_maintenance.set()
     if auth_thread:
         auth_thread.join(timeout=2)
     if order_update_supervisor:
         order_update_supervisor.stop()
     if runtime_thread:
         runtime_thread.join(timeout=2)
+    if maintenance_thread:
+        maintenance_thread.join(timeout=2)
     if execution_runtime:
         execution_runtime.stop()
     if session_coordinator:
@@ -627,7 +683,7 @@ def state():
             "universe_count": len(load_universe()),
             "mapping_ready":bool(current.get("mapping")),
             "market_feed": {**({"state":"NOT_CONFIGURED"} if session_coordinator is None else session_coordinator.snapshot()),
-                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15-15:00 IST",
+                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15–15:00 IST",
                             "opening_range_after":"09:16 IST"},
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
             "readiness": runtime_readiness() if ledger else {},
@@ -770,4 +826,3 @@ def put_live_control(body: SwitchBody):
         return {"live_switch": True, "readiness": runtime_readiness()}
     _ledger().set_control(False)
     return {"live_switch": False}
-
