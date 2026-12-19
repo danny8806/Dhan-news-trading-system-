@@ -1,0 +1,12 @@
+.coverage
+.env
+*.env
+!.env.example
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.sqlite3
+*.db
+logs/
+rollback_*/

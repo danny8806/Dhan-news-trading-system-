@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#080d14">
+  <meta name="color-scheme" content="dark">
+  <title>Sign in · Dhan Live Desk</title>
+  <link rel="stylesheet" href="/static/terminal.css">
+</head>
+<body class="login-body">
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="loginTitle">
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M5 16.5 10 11l3.2 3L19 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14.5 7.5H19V12" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <div>
+          <strong>Dhan Live Desk</strong>
+          <small>Execution &amp; risk console</small>
+        </div>
+      </div>
+      <div class="login-head">
+        <span class="section-kicker">Secure operator console</span>
+        <h1 id="loginTitle">Sign in to your desk</h1>
+        <p>Enter the dashboard password to view this session’s trading state and controls.</p>
+      </div>
+      <form class="login-form" id="loginForm">
+        <div class="field">
+          <label for="password">Dashboard password</label>
+          <div class="password-wrap">
+            <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter password" aria-required="true" autofocus>
+            <button class="password-toggle" id="passwordToggle" type="button" aria-label="Show password" aria-pressed="false">Show</button>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-block" id="submit" type="submit">Sign in</button>
+        <p class="login-error" id="error" role="alert" aria-live="polite" hidden></p>
+      </form>
+      <p class="login-foot">All times Asia/Kolkata (IST) · Session requires all readiness gates before any order is sent.</p>
+    </section>
+  </main>
+  <script>
+    (function () {
+      "use strict";
+      var form = document.getElementById("loginForm");
+      var password = document.getElementById("password");
+      var toggle = document.getElementById("passwordToggle");
+      var submit = document.getElementById("submit");
+      var error = document.getElementById("error");
+
+      function showError(message) {
+        error.textContent = message;
+        error.hidden = false;
+      }
+      function clearError() {
+        error.textContent = "";
+        error.hidden = true;
+      }
+      toggle.addEventListener("click", function () {
+        var showing = password.type === "text";
+        password.type = showing ? "password" : "text";
+        toggle.textContent = showing ? "Show" : "Hide";
+        toggle.setAttribute("aria-label", showing ? "Show password" : "Hide password");
+        toggle.setAttribute("aria-pressed", String(!showing));
+        password.focus();
+      });
+      password.addEventListener("input", clearError);
+      form.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        clearError();
+        var value = password.value;
+        if (!value) {
+          showError("Enter the dashboard password.");
+          password.focus();
+          return;
+        }
+        submit.disabled = true;
+        submit.textContent = "Signing in…";
+        try {
+          var response = await fetch("/api/auth/login", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: value })
+          });
+          if (response.ok) {
+            location.replace("/");
+            return;
+          }
+          var detail = "";
+          try {
+            var body = await response.json();
+            if (body && typeof body.detail === "string") detail = body.detail;
+          } catch (_) { /* non-JSON error body */ }
+          showError(detail || (response.status === 401
+            ? "Incorrect password. Check and try again."
+            : "Sign in failed. Try again."));
+          password.focus();
+          password.select();
+        } catch (_) {
+          showError("Dashboard is unavailable. Check the service connection and try again.");
+        } finally {
+          submit.disabled = false;
+          submit.textContent = "Sign in";
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

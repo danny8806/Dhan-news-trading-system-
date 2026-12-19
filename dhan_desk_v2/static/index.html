@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#080d14">
+  <meta name="color-scheme" content="dark">
+  <title>Dhan Live Desk</title>
+  <link rel="stylesheet" href="/static/terminal.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to dashboard</a>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#overview" aria-label="Dhan Live Desk home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none"><path d="M5 16.5 10 11l3.2 3L19 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14.5 7.5H19V12" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </span>
+        <span class="brand-copy"><strong>Dhan Live Desk</strong><small>Execution &amp; risk console</small></span>
+      </a>
+
+      <nav class="desk-nav" aria-label="Dashboard sections">
+        <a href="#overview" data-nav class="is-active">Overview</a>
+        <a href="#positionsPanel" data-nav>Positions</a>
+        <a href="#analytics" data-nav>Analytics</a>
+        <a href="#monitors" data-nav>Monitors</a>
+        <a href="#blotter" data-nav>Blotter</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="status-cluster" role="status" aria-label="Connection status and session clock">
+          <span class="status-pill" id="dhanPill"><i class="dot" id="dhanDot"></i><span id="dhanStatus">Dhan connecting</span></span>
+          <span class="status-pill" id="feedPill"><i class="dot" id="feedDot"></i><span id="feedStatus">Feed waiting</span></span>
+          <span class="status-pill" id="orderPill"><i class="dot" id="orderDot"></i><span id="orderStatus">Orders —</span></span>
+          <span class="clock-chip" id="clockStatus">Session —</span>
+        </div>
+        <div class="topbar-tools">
+          <button class="icon-btn" id="refreshState" type="button" title="Refresh dashboard now" aria-label="Refresh dashboard now">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>
+          </button>
+          <button class="btn btn-ghost btn-sm" id="logout" type="button">Sign out</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div class="connection-banner hidden" id="connectionBanner" role="alert">
+    <span class="banner-icon" aria-hidden="true">!</span>
+    <div class="banner-copy"><strong>Connection lost</strong><span id="connectionBannerText">Showing last known state. Retrying automatically.</span></div>
+    <button class="btn btn-sm btn-secondary" id="connectionRetry" type="button">Retry now</button>
+  </div>
+
+  <main class="workspace" id="main">
+    <div class="overview-stack" id="overview">
+      <section class="metrics" aria-label="Session performance">
+        <article class="metric" id="cardRealized">
+          <div class="metric-top">
+            <span class="metric-label">Today's realized P&amp;L</span>
+            <span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5"/><path d="M4 19h16"/><path d="m7 15 4-4 3 2 5-6"/></svg></span>
+          </div>
+          <div class="metric-value" id="metricRealized">—</div>
+          <div class="metric-foot" id="metricRealizedFoot">No closed trades yet</div>
+        </article>
+        <article class="metric" id="cardOpen">
+          <div class="metric-top">
+            <span class="metric-label">Open P&amp;L</span>
+            <span class="metric-top-right"><span class="metric-flag hidden" id="metricOpenFlag">Stale marks</span><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4 12L16 10h5"/></svg></span></span>
+          </div>
+          <div class="metric-value" id="metricOpen">—</div>
+          <div class="metric-foot" id="metricOpenFoot">Awaiting Dhan position marks</div>
+        </article>
+        <article class="metric" id="cardPositions">
+          <div class="metric-top">
+            <span class="metric-label">Open positions</span>
+            <span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/></svg></span>
+          </div>
+          <div class="metric-value" id="metricPositions">—</div>
+          <div class="metric-foot" id="metricPositionsFoot">Broker-confirmed positions</div>
+        </article>
+        <article class="metric" id="cardCumulative">
+          <div class="metric-top">
+            <span class="metric-label">Cumulative realized</span>
+            <span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 6-6 4 4 8-8"/><path d="M15 7h6v6"/></svg></span>
+          </div>
+          <div class="metric-value" id="metricCumulative">—</div>
+          <div class="metric-foot" id="metricCumulativeFoot">Durable PostgreSQL ledger</div>
+        </article>
+      </section>
+
+      <div class="primary-grid">
+        <section class="panel selection-panel" id="selection" aria-labelledby="selectionTitle">
+          <div class="panel-head">
+            <div class="panel-heading">
+              <span class="section-kicker">01 · Session input</span>
+              <h2 id="selectionTitle">Selected Stocks</h2>
+              <p>Build today's session list, lock it, and confirm exact Dhan mappings before execution.</p>
+            </div>
+            <span class="pill" id="listState">Waiting for CSV</span>
+          </div>
+
+          <div class="csv-editor" id="csvEditor">
+            <div class="csv-editor-bar">
+              <div class="editor-file">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>
+                <span class="editor-filename">session-list.csv</span>
+                <span class="editor-mode" id="csvEditorMode">Editable</span>
+              </div>
+              <div class="csv-stats" id="csvStats" aria-live="polite"><span class="stat-chip">No rows</span></div>
+            </div>
+            <textarea id="csvInput" rows="7" spellcheck="false" autocomplete="off" autocapitalize="characters" placeholder="symbol,direction&#10;RELIANCE,LONG&#10;TCS,SHORT" aria-label="Session CSV: symbol,direction"></textarea>
+            <div class="csv-editor-foot">
+              <span class="csv-validation" id="csvValidation">Paste CSV rows or upload a file.</span>
+              <span class="csv-limit">Max 500 symbols · 64 KB</span>
+            </div>
+          </div>
+
+          <div class="selection-actions">
+            <label class="btn btn-secondary file-input-wrap" id="csvFileLabel" for="csvFile">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+              <span>Upload CSV</span>
+              <input id="csvFile" type="file" accept=".csv,text/csv">
+            </label>
+            <button class="btn btn-primary" id="lockList" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+              <span class="btn-label">Lock &amp; map</span>
+            </button>
+            <button class="btn btn-secondary" id="unlockList" type="button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 7.5-2"/></svg>
+              <span>Unlock</span>
+            </button>
+            <button class="btn btn-ghost btn-quiet-danger" id="resetList" type="button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v5M14 11v5"/></svg>
+              <span>Reset</span>
+            </button>
+            <button class="btn btn-secondary push-right" id="refreshMapping" type="button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>
+              <span>Refresh mapping</span>
+            </button>
+          </div>
+          <div class="helper" id="csvStatus" role="status" aria-live="polite">Up to 500 symbols; any mix of LONG and SHORT.</div>
+
+          <div class="selection-lists">
+            <article class="locked-group long">
+              <div class="group-head"><span class="group-dot" aria-hidden="true"></span><h3>Long</h3><span class="group-count" id="longCount">0</span></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th scope="col">Symbol</th><th scope="col">Dhan ID</th><th scope="col">Mapping</th></tr></thead>
+                  <tbody id="longRows"><tr><td class="empty" colspan="3">No locked symbols.</td></tr></tbody>
+                </table>
+              </div>
+            </article>
+            <article class="locked-group short">
+              <div class="group-head"><span class="group-dot" aria-hidden="true"></span><h3>Short</h3><span class="group-count" id="shortCount">0</span></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th scope="col">Symbol</th><th scope="col">Dhan ID</th><th scope="col">Mapping</th></tr></thead>
+                  <tbody id="shortRows"><tr><td class="empty" colspan="3">No locked symbols.</td></tr></tbody>
+                </table>
+              </div>
+            </article>
+          </div>
+          <p class="selection-meta" id="selectionMeta">Session reset runs at 19:00 IST with a 07:00 IST fallback. Unlock or reset is allowed only before order activity, with LIVE OFF; an old reset marker never clears a newer selection. History is retained.</p>
+        </section>
+
+        <aside class="panel live-card" id="execution" aria-labelledby="executionTitle">
+          <div class="panel-head live-head">
+            <div class="panel-heading">
+              <span class="section-kicker">02 · Execution</span>
+              <h2 id="executionTitle">Dhan Live</h2>
+              <p>Opening-range entries, broker-routed exits and strategy controls.</p>
+            </div>
+            <button class="live-switch is-off" id="liveGate" type="button" disabled title="Runtime is not yet connected" aria-pressed="false">
+              <span class="switch-track" aria-hidden="true"><i></i></span>
+              <span class="switch-copy"><span class="switch-caption">Execution</span><strong>LIVE OFF</strong></span>
+            </button>
+          </div>
+
+          <div class="readiness-card" id="readinessCard">
+            <div class="readiness-icon" id="readinessIcon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.4 3 8.1 7.5 9.5 4.5-1.4 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg>
+            </div>
+            <div class="readiness-copy">
+              <span class="section-kicker">System readiness</span>
+              <strong id="readinessTitle">Checking</strong>
+              <p id="readinessText">Loading service state.</p>
+            </div>
+          </div>
+
+          <div class="gate-list" aria-label="Readiness gates">
+            <div class="gate-row">
+              <span class="gate-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6H14a4 4 0 0 1 0 8h-4a4 4 0 0 0 0 8h.5"/></svg></span>
+              <div class="gate-copy"><b>Market mapping</b><small id="mappingState">Waiting for Dhan mapping</small></div>
+              <span class="gate-state is-wait" id="mappingGateState">CHECK</span>
+            </div>
+            <div class="gate-row">
+              <span class="gate-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h16"/><rect x="7" y="4" width="4" height="6" rx="1" fill="currentColor" stroke="none"/></svg></span>
+              <div class="gate-copy"><b>Opening range</b><small id="rangeState">09:15 candle · evaluate after 09:16 IST</small></div>
+              <span class="gate-state is-wait" id="rangeGateState">CHECK</span>
+            </div>
+            <div class="gate-row">
+              <span class="gate-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12a7 7 0 0 1 14 0"/><path d="M3 10l2 2 2-2M19 14l2 2 2-2" transform="translate(-2 0)"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><path d="M12 13.5V18"/></svg></span>
+              <div class="gate-copy"><b>Market feed</b><small id="feedState">Connecting to Dhan quote feed</small></div>
+              <span class="gate-state is-wait" id="feedGateState">CHECK</span>
+            </div>
+            <div class="gate-row">
+              <span class="gate-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2.5"/><path d="M9.5 9.5h5v5h-5zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg></span>
+              <div class="gate-copy"><b>Execution runtime</b><small id="runtimeState">Not connected</small></div>
+              <span class="gate-state is-wait" id="runtimeGateState">CHECK</span>
+            </div>
+            <div class="gate-row">
+              <span class="gate-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4h9v16h-9"/><path d="M13 12H3"/><path d="m7 8-4 4 4 4"/></svg></span>
+              <div class="gate-copy"><b>Exit path</b><small id="exitState">Broker-reconciled exits need Dhan login and ledger health</small></div>
+              <span class="gate-state is-wait" id="exitGateState">CHECK</span>
+            </div>
+          </div>
+
+          <section class="settings-block" aria-labelledby="settingsHeading">
+            <div class="settings-head">
+              <div><h3 id="settingsHeading">Strategy &amp; risk</h3><p>Position sizing, ORB trigger, stop loss and EOD exit.</p></div>
+              <button class="collapse-btn" id="settingsToggle" type="button" aria-expanded="true" aria-controls="settingsBody">
+                <span id="settingsToggleLabel">Hide</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+            <div id="settingsBody">
+              <div class="settings-summary" id="settingsSummary" aria-label="Active strategy configuration"></div>
+              <form id="settingsForm">
+                <div class="setting-grid">
+                  <div class="field">
+                    <label for="sizeMode">Sizing mode</label>
+                    <select id="sizeMode">
+                      <option value="QUANTITY">Quantity per stock</option>
+                      <option value="CAPITAL">Capital per stock</option>
+                    </select>
+                  </div>
+                  <div class="field" id="quantityWrap">
+                    <label for="quantity">Qty per stock</label>
+                    <input id="quantity" type="number" min="1" max="100000" step="1" value="2" inputmode="numeric" required>
+                  </div>
+                  <div class="field hidden" id="capitalWrap">
+                    <label for="capital">Capital per stock (₹)</label>
+                    <input id="capital" type="number" min="1" step="1" value="100000" inputmode="decimal" required>
+                  </div>
+                  <div class="field field-full">
+                    <label for="triggerMode">ORB trigger</label>
+                    <select id="triggerMode">
+                      <option value="SIGNAL_DIRECTION">Signal direction only</option>
+                      <option value="FIRST_CROSS_ANY_DIRECTION">First cross, either direction</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="stopMode">Stop loss</label>
+                    <select id="stopMode">
+                      <option value="OFF">Off</option>
+                      <option value="ORB_HIGH_LOW">ORB high / low</option>
+                      <option value="PERCENT">Percent from fill</option>
+                    </select>
+                  </div>
+                  <div class="field hidden" id="stopPercentWrap">
+                    <label for="stopPercent">Stop %</label>
+                    <input id="stopPercent" type="number" min="0.1" max="20" step="0.1" value="1" inputmode="decimal" required>
+                  </div>
+                  <div class="field">
+                    <label for="eodTime">EOD exit (IST)</label>
+                    <input id="eodTime" type="time" min="09:17" max="15:30" value="15:00" required>
+                  </div>
+                </div>
+                <div class="settings-actions">
+                  <span class="settings-state is-saved" id="settingsDirtyBadge">Saved</span>
+                  <div class="settings-buttons">
+                    <button class="btn btn-ghost btn-sm" id="settingsReset" type="button" disabled>Discard</button>
+                    <button class="btn btn-primary btn-sm" id="settingsSave" type="submit" disabled>Save settings</button>
+                  </div>
+                </div>
+              </form>
+              <div class="helper" id="settingsStatus" role="status" aria-live="polite"></div>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </div>
+
+    <section class="panel positions-panel" id="positionsPanel" aria-labelledby="positionsTitle">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="section-kicker">Live exposure</span>
+          <h2 id="positionsTitle">Open Positions</h2>
+          <p>Broker-confirmed positions with accepted Dhan marks, protective stops and manual exit routing.</p>
+        </div>
+        <span class="pill" id="positionsCount">0 open</span>
+      </div>
+      <div class="table-wrap stack-wrap">
+        <table class="positions-table">
+          <thead>
+            <tr>
+              <th scope="col">Symbol</th>
+              <th scope="col">Side</th>
+              <th scope="col" class="num">Qty</th>
+              <th scope="col" class="num">Avg fill</th>
+              <th scope="col" class="num">Mark</th>
+              <th scope="col" class="num">P&amp;L</th>
+              <th scope="col" class="num">Stop</th>
+              <th scope="col">State</th>
+              <th scope="col" class="col-action">Action</th>
+            </tr>
+          </thead>
+          <tbody id="positionsRows"><tr class="empty-row"><td class="empty" colspan="9">Waiting for service state.</td></tr></tbody>
+        </table>
+      </div>
+      <div class="panel-foot-note" id="closeStatus" role="status" aria-live="polite">Initializing position view.</div>
+    </section>
+
+    <section class="analytics-grid" id="analytics" aria-label="Performance analytics">
+      <section class="panel chart-panel" aria-labelledby="equityTitle">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <span class="section-kicker">Performance</span>
+            <h2 id="equityTitle">Equity Curve</h2>
+            <p>Cumulative realized P&amp;L by session from the durable ledger.</p>
+          </div>
+          <div class="panel-tools">
+            <div class="segmented" role="group" aria-label="Equity curve range">
+              <button class="seg-btn" id="equityRange7" type="button" data-equity-range="7" aria-pressed="false">7D</button>
+              <button class="seg-btn" id="equityRange30" type="button" data-equity-range="30" aria-pressed="false">30D</button>
+              <button class="seg-btn" id="equityRangeAll" type="button" data-equity-range="all" aria-pressed="true">All</button>
+            </div>
+            <span class="pill" id="equityPill">No data</span>
+          </div>
+        </div>
+        <div class="equity-summary" id="equitySummary"></div>
+        <div class="chart" id="equityChart" aria-label="Equity curve"><div class="empty-state"><strong>No equity history yet</strong><span>Closed session P&amp;L will build the curve.</span></div></div>
+      </section>
+      <section class="panel history-panel" aria-labelledby="historyTitle">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <span class="section-kicker">Session ledger</span>
+            <h2 id="historyTitle">Daily History</h2>
+            <p>Realized P&amp;L, exits and closed trades by session.</p>
+          </div>
+          <span class="pill" id="historyPill">0 sessions</span>
+        </div>
+        <div class="table-wrap stack-wrap daily-table">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Session</th>
+                <th scope="col" class="num">Realized P&amp;L</th>
+                <th scope="col" class="num">Cumulative</th>
+                <th scope="col" class="num">Exits</th>
+                <th scope="col" class="num">Trades</th>
+                <th scope="col" class="num">W / L</th>
+              </tr>
+            </thead>
+            <tbody id="historyRows"><tr class="empty-row"><td class="empty" colspan="6">No history yet.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="analytics-grid monitors-grid" id="monitors" aria-label="Market monitors">
+      <section class="panel" aria-labelledby="mappingTitle">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <span class="section-kicker">Instrument map</span>
+            <h2 id="mappingTitle">Mapping Monitor</h2>
+            <p>Session CSV symbols and exact Dhan security IDs.</p>
+          </div>
+          <span class="pill" id="mappingMonitorPill">0 / 0 mapped</span>
+        </div>
+        <div class="table-wrap stack-wrap daily-table">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Symbol</th>
+                <th scope="col">Side</th>
+                <th scope="col">Dhan ID</th>
+                <th scope="col">Segment</th>
+                <th scope="col">Mapping</th>
+                <th scope="col">Opening candle</th>
+              </tr>
+            </thead>
+            <tbody id="mappingRows"><tr class="empty-row"><td class="empty" colspan="6">Lock a session CSV to monitor mapping.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="orbTitle">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <span class="section-kicker">Entry window · 09:16–09:30 IST</span>
+            <h2 id="orbTitle">ORB Monitor</h2>
+            <p>Opening ranges, last accepted tick and entry-window state per symbol.</p>
+          </div>
+          <span class="pill" id="orbMonitorPill">0 / 0 ready</span>
+        </div>
+        <div class="table-wrap stack-wrap daily-table">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Symbol</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="num">ORB high</th>
+                <th scope="col" class="num">ORB low</th>
+                <th scope="col" class="num">Last</th>
+                <th scope="col" class="num">Tick age</th>
+                <th scope="col">State</th>
+              </tr>
+            </thead>
+            <tbody id="orbRows"><tr class="empty-row"><td class="empty" colspan="7">Lock and map a session CSV to monitor ORB.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <section class="bottom-data-grid" id="blotter" aria-label="Blotter and activity">
+      <section class="panel orders-panel" aria-labelledby="blotterTitle">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <span class="section-kicker">Blotter</span>
+            <h2 id="blotterTitle">Orders &amp; Fills</h2>
+            <p>Order intents, failed gates and broker-executed fills for this session.</p>
+          </div>
+          <div class="panel-tools">
+            <div class="segmented" role="group" aria-label="Blotter view">
+              <button class="seg-btn" id="tabOrders" type="button" aria-pressed="true">Orders</button>
+              <button class="seg-btn" id="tabFills" type="button" aria-pressed="false">Fills</button>
+            </div>
+            <span class="pill" id="blotterPill">0 rows</span>
+          </div>
+        </div>
+        <div class="blotter-toolbar">
+          <div class="search-field">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="blotterSearch" type="search" placeholder="Filter orders…" autocomplete="off" aria-label="Filter blotter rows">
+          </div>
+        </div>
+        <div class="table-wrap stack-wrap" id="ordersWrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Time</th>
+                <th scope="col">Type</th>
+                <th scope="col">Symbol</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="num">Qty</th>
+                <th scope="col">Status</th>
+                <th scope="col">Reason</th>
+                <th scope="col">Order / Flags</th>
+              </tr>
+            </thead>
+            <tbody id="orderRows"><tr class="empty-row"><td class="empty" colspan="8">No order intents for this session.</td></tr></tbody>
+          </table>
+        </div>
+        <div class="table-wrap stack-wrap hidden" id="fillsWrap">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Time</th>
+                <th scope="col">Symbol</th>
+                <th scope="col">Type</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="num">Qty</th>
+                <th scope="col" class="num">Price</th>
+                <th scope="col" class="num">Realized P&amp;L</th>
+                <th scope="col">Reason</th>
+              </tr>
+            </thead>
+            <tbody id="fillRows"><tr class="empty-row"><td class="empty" colspan="8">No fills recorded for this session.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel history-panel trades-panel" aria-labelledby="tradesTitle">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <span class="section-kicker">Closed positions</span>
+            <h2 id="tradesTitle">Closed Trades</h2>
+            <p>Archived exits with entry/exit prices and realized P&amp;L.</p>
+          </div>
+          <span class="pill" id="tradesPill">0 trades</span>
+        </div>
+        <div class="table-wrap stack-wrap trade-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Time</th>
+                <th scope="col">Symbol</th>
+                <th scope="col">Side</th>
+                <th scope="col" class="num">Qty</th>
+                <th scope="col" class="num">Entry</th>
+                <th scope="col" class="num">Exit</th>
+                <th scope="col" class="num">Realized P&amp;L</th>
+                <th scope="col">Reason</th>
+              </tr>
+            </thead>
+            <tbody id="tradeRows"><tr class="empty-row"><td class="empty" colspan="8">No closed trades for this session.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel activity-panel" aria-labelledby="activityTitle">
+        <div class="panel-head">
+          <div class="panel-heading">
+            <span class="section-kicker">System telemetry</span>
+            <h2 id="activityTitle">Activity</h2>
+            <p>Login, mapping, opening candle, orders, exits and manual actions.</p>
+          </div>
+          <span class="pill" id="updatedAt">Loading</span>
+        </div>
+        <div class="activity-toolbar" role="group" aria-label="Filter activity" id="activityFilters">
+          <button class="filter-btn is-active" type="button" data-activity-filter="all" aria-pressed="true">All</button>
+          <button class="filter-btn" type="button" data-activity-filter="orders" aria-pressed="false">Orders</button>
+          <button class="filter-btn" type="button" data-activity-filter="trades" aria-pressed="false">Trades</button>
+          <button class="filter-btn" type="button" data-activity-filter="session" aria-pressed="false">Session</button>
+        </div>
+        <ul class="event-list" id="events"><li class="event-empty">Waiting for service state.</li></ul>
+      </section>
+    </section>
+
+    <footer class="footer">
+      <span class="footer-brand"><b>DD</b> Dhan Live Desk</span>
+      <span>All times Asia/Kolkata (IST) · Marks use accepted Dhan ticks only · Session state is reconciled with the durable ledger</span>
+    </footer>
+  </main>
+</div>
+
+<dialog class="modal" id="closeDialog" aria-labelledby="closeDialogTitle">
+  <div class="modal-card variant-danger">
+    <div class="modal-head">
+      <span class="section-kicker">Manual exit · Broker routed</span>
+      <h2 id="closeDialogTitle">Submit exit order?</h2>
+    </div>
+    <p class="modal-text" id="closeDialogText"></p>
+    <div class="ticket-grid" id="closeDialogSummary"></div>
+    <div class="callout callout-warning">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 3.5 19h17L12 4Z"/><path d="M12 9v5"/><circle cx="12" cy="16.5" r=".8" fill="currentColor" stroke="none"/></svg>
+      <span>A real market exit is sent to Dhan. The local position stays open until broker reconciliation confirms the terminal fill.</span>
+    </div>
+    <p class="modal-error hidden" id="closeDialogError" role="alert"></p>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="closeCancel" type="button">Cancel</button>
+      <button class="btn btn-danger" id="closeConfirm" type="button">Submit exit order</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog class="modal" id="confirmDialog" aria-labelledby="confirmDialogTitle">
+  <div class="modal-card" id="confirmDialogCard">
+    <div class="modal-head">
+      <span class="section-kicker" id="confirmDialogKicker">Confirm action</span>
+      <h2 id="confirmDialogTitle">Confirm action</h2>
+    </div>
+    <p class="modal-text" id="confirmDialogText"></p>
+    <p class="modal-error hidden" id="confirmDialogError" role="alert"></p>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="confirmDialogCancel" type="button">Cancel</button>
+      <button class="btn btn-primary" id="confirmDialogConfirm" type="button">Confirm</button>
+    </div>
+  </div>
+</dialog>
+
+<div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
