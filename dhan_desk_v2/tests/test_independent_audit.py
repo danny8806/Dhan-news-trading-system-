@@ -201,7 +201,7 @@ def test_audit_tick_to_order_to_actual_direction_stop_and_eod():
         readiness=lambda: {key: True for key in (
             "dhan_authenticated", "ledger_healthy", "mapping_fresh",
             "opening_candle_complete", "market_feed_fresh", "market_window",
-            "order_update_connected", "live_switch")},
+            "order_update_connected", "broker_books_fresh", "live_switch")},
         settings=lambda: settings, clock=lambda: now[0])
     runtime.load_session(DAY, [{"symbol": "AUDIT", "direction": "LONG"}],
                          {"AUDIT": {"security_id": "1333"}},

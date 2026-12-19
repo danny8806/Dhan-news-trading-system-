@@ -25,7 +25,7 @@ ENTRY_WINDOW_END=time(9,30)
 # implemented by the application and therefore must not be advertised as gates.
 REQUIRED_ENTRY_GATES=("dhan_authenticated","ledger_healthy","mapping_fresh",
     "opening_candle_complete","market_feed_fresh","market_window",
-    "order_update_connected","live_switch")
+    "order_update_connected","broker_books_fresh","live_switch")
 REQUIRED_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 REQUIRED_EOD_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 ENTRY_MAX_ATTEMPTS=2
@@ -293,7 +293,8 @@ class DhanExecutionRuntime:
 
     def confirm_fill(self, *, intent_id:str, position_id:str, session_date:date,
                      symbol:str, security_id:str, direction:str, quantity:int,
-                     average_fill:Decimal, opening_high:Decimal, opening_low:Decimal) -> Position:
+                     average_fill:Decimal, opening_high:Decimal, opening_low:Decimal,
+                     intent_status:str = "FILLED", intent_detail:dict | None = None) -> Position:
         if quantity<=0 or average_fill<=0 or direction not in {"LONG","SHORT"}:
             raise ValueError("Only broker-confirmed positive fills can create a position")
         settings=self._settings()
@@ -302,6 +303,9 @@ class DhanExecutionRuntime:
         position=Position(position_id,session_date,symbol,security_id,direction,quantity,
             average_fill,opening_high,opening_low,stop)
         self.store.confirm_position(intent_id,position)
+        if intent_status != "FILLED":
+            self.store.update_intent(intent_id, intent_status,
+                {"filled_quantity": quantity, **(intent_detail or {})})
         with self._guard:
             self._positions[symbol]=position
         return position

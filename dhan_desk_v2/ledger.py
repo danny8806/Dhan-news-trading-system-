@@ -218,7 +218,7 @@ class PostgresLedger:
         if not order_id or not status:
             return
         with self.engine.begin() as conn:
-            conn.execute(text("UPDATE dhan_desk_v2.order_intents SET status=:status, broker_order_id=COALESCE(broker_order_id,:order_id), payload=payload || CAST(:detail AS jsonb), updated_at=now() WHERE session_date=:day AND (broker_order_id=:order_id OR correlation_id=:correlation_id)"),
+            conn.execute(text("UPDATE dhan_desk_v2.order_intents SET status=CASE WHEN intent_type='EXIT' AND :status IN ('REJECTED','CANCELLED','EXPIRED') THEN 'EXIT_FAILED' ELSE :status END, broker_order_id=COALESCE(broker_order_id,:order_id), payload=payload || CAST(:detail AS jsonb), updated_at=now() WHERE session_date=:day AND (broker_order_id=:order_id OR correlation_id=:correlation_id)"),
                          {"day": day, "status": status, "order_id": order_id,
                           "correlation_id": str(data.get("correlationId") or
                                                 data.get("CorrelationId") or ""),
@@ -227,6 +227,14 @@ class PostgresLedger:
     def close_position(self, position_id:str) -> None:
         with self.engine.begin() as conn:
             conn.execute(text("DELETE FROM dhan_desk_v2.positions WHERE position_id=:position_id"),{"position_id":position_id})
+
+    def update_position_quantity(self, position_id: str, quantity: int) -> None:
+        if quantity <= 0:
+            self.close_position(position_id)
+            return
+        with self.engine.begin() as conn:
+            conn.execute(text("UPDATE dhan_desk_v2.positions SET payload=jsonb_set(payload,'{quantity}',to_jsonb(:quantity::integer),true),updated_at=now() WHERE position_id=:position_id"),
+                         {"position_id": position_id, "quantity": quantity})
 
     def open_positions(self, day:date):
         from dhan_desk_v2.runtime import Position

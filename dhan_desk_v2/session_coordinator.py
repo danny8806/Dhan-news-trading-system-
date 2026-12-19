@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from dhan_desk_v2.feed_supervisor import FeedSupervisor
 from dhan_desk_v2.opening_range import extract_opening_range
+from dhan_desk_v2.nse_calendar import is_regular_session
 
 IST=ZoneInfo("Asia/Kolkata")
 
@@ -120,7 +121,8 @@ class DhanSessionCoordinator:
         if day is None or not accepting:
             return
         exchange_at=tick.exchange_time.astimezone(IST)
-        if exchange_at.date()!=day or not time(9,15)<=exchange_at.time()<time(15,0):
+        if (exchange_at.date()!=day or not is_regular_session(exchange_at.date()) or
+                not time(9,15)<=exchange_at.time()<time(15,0)):
             return
         symbol=self._mapping_by_id.get(tick.security_id)
         if symbol is None or tick.received_at is None:

@@ -27,6 +27,7 @@ from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
 from dhan_desk_v2.runtime import DhanExecutionRuntime
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.order_update import OrderUpdateSupervisor
+from dhan_desk_v2.nse_calendar import is_regular_session, previous_regular_session
 
 from dotenv import load_dotenv
 
@@ -49,6 +50,8 @@ stop_auth = threading.Event()
 stop_runtime = threading.Event()
 last_fallback_poll = 0.0
 last_book_recovery_poll = 0.0
+last_broker_books_monotonic = 0.0
+last_broker_books_error: str | None = None
 login_attempts: dict[str, list[float]] = {}
 login_attempts_lock = threading.Lock()
 
@@ -59,9 +62,7 @@ def current_day() -> date:
     # Calendar days are not trading sessions.  In particular, Monday before
     # 07:00 must use Friday, and weekend dashboards must not create a new
     # Saturday/Sunday session that can accidentally receive selections.
-    while day.weekday() >= 5:
-        day -= timedelta(days=1)
-    return day
+    return previous_regular_session(day)
 
 
 def _mapping_complete(selection, mapping) -> bool:
@@ -253,6 +254,9 @@ def runtime_readiness() -> dict[str, bool]:
         "market_feed_fresh": feed_ok,
         "market_window": in_entry_window,
         "order_update_connected": order_update_state == "CONNECTED",
+        "broker_books_fresh": bool(last_broker_books_monotonic and
+                                    time.monotonic() - last_broker_books_monotonic <= 45.0 and
+                                    not last_broker_books_error),
         "live_switch": live_switch,
     }
 
@@ -293,67 +297,112 @@ def _book_rows(value):
     return None
 
 
+def _book_value(row: dict, *keys, default=None):
+    for key in keys:
+        if key in row and row[key] is not None:
+            return row[key]
+    return default
+
+
 def reconcile_broker_books() -> None:
     """Resolve acknowledged/unknown intents from Dhan's durable books."""
+    global last_broker_books_monotonic, last_broker_books_error
     if execution_runtime is None or ledger is None or dhan is None or not dhan.authenticated:
         return
     day=current_day()
-    books=dhan.account_books()
+    try:
+        books=dhan.account_books()
+    except Exception as exc:
+        last_broker_books_error = type(exc).__name__
+        raise
     if not isinstance(books, dict):
+        last_broker_books_error = "MalformedBooks"
         return
-    ledger.save_broker_books(day,books)
+    try:
+        ledger.save_broker_books(day,books)
+    except Exception as exc:
+        last_broker_books_error = type(exc).__name__
+        raise
     refresh_positions = getattr(execution_runtime, "refresh_positions", None)
     if refresh_positions:
         refresh_positions()
     orders=_book_rows(books.get("orders"))
     positions=_book_rows(books.get("positions"))
     if orders is None or positions is None:
+        last_broker_books_error = "MalformedBooks"
         return
+    last_broker_books_monotonic = time.monotonic()
+    last_broker_books_error = None
     position_by_security={}
     for row in positions:
         try:
-            if row.get("securityId") is not None and int(row.get("netQty", 0) or 0) != 0:
-                position_by_security[str(row["securityId"])] = row
+            security_id = _book_value(row, "securityId", "SecurityId", "security_id")
+            net_qty = int(_book_value(row, "netQty", "NetQty", "net_qty", default=0) or 0)
+            if security_id is not None and net_qty != 0:
+                position_by_security[str(security_id)] = row
         except (TypeError, ValueError):
             continue
+    open_positions = getattr(ledger, "open_positions", None)
+    local_positions = ({position.position_id: position for position in open_positions(day)}
+                       if open_positions else {})
     ranges=ledger.opening_ranges(day)
     for intent in ledger.pending_intents(day):
         try:
             correlation=str(intent.get("correlation_id") or "")
             broker_order=str(intent.get("broker_order_id") or "")
-            order=next((row for row in orders if str(row.get("orderId") or row.get("order_id") or "") == broker_order
-                        or str(row.get("correlationId") or row.get("correlation_id") or "") == correlation),None)
-            status=str((order or {}).get("orderStatus") or (order or {}).get("status") or "").upper()
-            if status in {"REJECTED","CANCELLED","EXPIRED"}:
-                ledger.update_intent(intent["intent_id"],status,{"broker_status":status})
-                continue
+            order=next((row for row in orders if str(_book_value(row, "orderId", "OrderId", "orderNo", "OrderNo", "order_id", default="")) == broker_order
+                        or str(_book_value(row, "correlationId", "CorrelationId", "correlation_id", default="")) == correlation),None)
+            status=str(_book_value(order or {}, "orderStatus", "OrderStatus", "status", "Status", default="").upper())
             if intent.get("intent_type")=="EXIT":
                 position_id=intent.get("position_id")
+                broker_position=position_by_security.get(str(intent.get("security_id")))
+                remaining = 0
+                if broker_position:
+                    remaining = abs(int(_book_value(broker_position, "netQty", "NetQty", "net_qty", default=0) or 0))
+                local = local_positions.get(position_id)
                 # Absence from a snapshot is not proof of an executed exit.
                 # Require an explicit terminal broker status before deleting
                 # the local position; otherwise a transient/partial book read
                 # could make the system forget a live position.
-                if status in {"TRADED", "FILLED"} and str(intent.get("security_id")) not in position_by_security:
+                if status in {"REJECTED", "CANCELLED", "EXPIRED"}:
+                    ledger.update_intent(intent["intent_id"], "EXIT_FAILED",
+                                         {"broker_status": status, "manual_action_required": True})
+                elif status in {"TRADED", "FILLED"} and remaining == 0:
                     if position_id:
                         ledger.close_position(position_id)
                     ledger.update_intent(intent["intent_id"],"FILLED",{"reconciled":True})
+                elif status in {"TRADED", "FILLED", "PART_TRADED", "PARTIALLY_FILLED"} and local and remaining < local.quantity:
+                    updater = getattr(ledger, "update_position_quantity", None)
+                    if updater:
+                        updater(position_id, remaining)
+                    ledger.update_intent(intent["intent_id"], "EXIT_PARTIAL",
+                                         {"remaining_quantity": remaining,
+                                          "manual_action_required": remaining > 0})
+                continue
+            if status in {"REJECTED","CANCELLED","EXPIRED"}:
+                ledger.update_intent(intent["intent_id"],status,{"broker_status":status})
                 continue
             broker_position=position_by_security.get(str(intent.get("security_id")))
             if not broker_position:
                 continue
-            net=int(broker_position.get("netQty",0) or 0)
+            net=int(_book_value(broker_position, "netQty", "NetQty", "net_qty", default=0) or 0)
             direction="LONG" if net > 0 else "SHORT"
-            average=(broker_position.get("buyAvg") if direction=="LONG" else broker_position.get("sellAvg"))
-            average=average or broker_position.get("costPrice") or broker_position.get("averagePrice")
+            average=(_book_value(broker_position, "buyAvg", "BuyAvg") if direction=="LONG" else
+                     _book_value(broker_position, "sellAvg", "SellAvg"))
+            average=average or _book_value(broker_position, "costPrice", "CostPrice", "averagePrice", "AveragePrice")
             opening=ranges.get(intent["symbol"])
             if not net or average is None or not opening:
                 continue
-            position_id=str(broker_position.get("positionId") or
+            position_id=str(_book_value(broker_position, "positionId", "PositionId", default=None) or
                             f"{day.isoformat()}-{intent['symbol']}-{intent['intent_id'][:12]}")
+            target_quantity=int(intent.get("quantity") or 0)
+            fill_status="FILLED" if target_quantity and abs(net) >= target_quantity else "PARTIAL"
             execution_runtime.confirm_fill(intent_id=intent["intent_id"],position_id=position_id,
                 session_date=day,symbol=intent["symbol"],security_id=str(intent["security_id"]),
                 direction=direction,quantity=abs(net),average_fill=Decimal(str(average)),
-                opening_high=Decimal(str(opening["high"])),opening_low=Decimal(str(opening["low"])))
+                opening_high=Decimal(str(opening["high"])),opening_low=Decimal(str(opening["low"])),
+                intent_status=fill_status,
+                intent_detail={"target_quantity": target_quantity})
         except Exception:
             # One malformed/rejected symbol must not block other symbols.
             continue
@@ -388,7 +437,7 @@ def runtime_worker() -> None:
         # throttled batched REST LTP snapshot. This is an exit/stop fallback;
         # it is never used to authorize a new entry.
         now = datetime.now(IST)
-        if now.weekday() < 5 and day_time(9, 15) <= now.time() < day_time(15, 5):
+        if is_regular_session(now.date()) and day_time(9, 15) <= now.time() < day_time(15, 5):
             feed_state = session_coordinator.feed_state if session_coordinator else "NOT_CONFIGURED"
             if feed_state != "CONNECTED" and time.monotonic() - last_fallback_poll >= 1.05:
                 try:
@@ -404,11 +453,13 @@ def runtime_worker() -> None:
 
 
 def startup() -> None:
-    global ledger, dhan, auth_thread, runtime_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state
+    global ledger, dhan, auth_thread, runtime_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state, last_broker_books_monotonic, last_broker_books_error
     session_coordinator = None
     execution_runtime = None
     order_update_supervisor = None
     order_update_state = "NOT_CONFIGURED"
+    last_broker_books_monotonic = 0.0
+    last_broker_books_error = None
     dhan = None
     database_url = os.environ.get("LIVE_DATABASE_URL", "")
     if not database_url:
@@ -511,7 +562,10 @@ def health():
             "order_update": {"state": order_update_state,
                              "connect_trigger": "AUTHENTICATED",
                              "reconciliation": "ON_CONNECT_AND_TRADED"},
-            "market_feed": "NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state}
+            "market_feed": "NOT_CONFIGURED" if session_coordinator is None else session_coordinator.feed_state,
+            "broker_books": {"fresh": bool(last_broker_books_monotonic and
+                                              time.monotonic() - last_broker_books_monotonic <= 45.0),
+                             "error": last_broker_books_error}}
 
 
 @app.get("/ready")

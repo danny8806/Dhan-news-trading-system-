@@ -199,7 +199,8 @@ def test_full_entry_reconciliation_and_eod_exit_lifecycle(monkeypatch):
         readiness=lambda: {"dhan_authenticated": True, "ledger_healthy": True,
             "mapping_fresh": True, "opening_candle_complete": True,
             "market_feed_fresh": True, "market_window": True,
-            "order_update_connected": True, "live_switch": True},
+            "order_update_connected": True, "broker_books_fresh": True,
+            "live_switch": True},
         settings=lambda: DeskSettings(quantity=2), clock=lambda: now[0])
     runtime.load_session(day, [{"symbol": "ABC", "direction": "LONG"},
                                 {"symbol": "BAD", "direction": "LONG"}],
@@ -267,7 +268,7 @@ def test_symbols_enter_in_parallel_and_one_broker_failure_does_not_block_others(
         readiness=lambda: {key: True for key in (
             "dhan_authenticated", "ledger_healthy", "mapping_fresh",
             "opening_candle_complete", "market_feed_fresh", "market_window",
-            "order_update_connected", "live_switch")},
+            "order_update_connected", "broker_books_fresh", "live_switch")},
         settings=lambda: DeskSettings(quantity=1), clock=lambda: now)
     symbols = ["A", "B", "C"]
     runtime.load_session(day, [{"symbol": symbol, "direction": "LONG"} for symbol in symbols],
