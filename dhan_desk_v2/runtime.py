@@ -24,9 +24,12 @@ ENTRY_WINDOW_END=time(9,30)
 # These are deliberately limited to gates this service can verify locally.
 # Network/IP allow-list and research/account-book freshness checks were never
 # implemented by the application and therefore must not be advertised as gates.
-REQUIRED_ENTRY_GATES=("dhan_authenticated","ledger_healthy","mapping_fresh",
-    "opening_candle_complete","market_feed_fresh","market_window",
-    "live_switch")
+# Only authentication and the operator live switch are global entry gates.
+# Mapping and opening range are overlaid per symbol at dispatch time. Feed
+# freshness, market-window reporting, and ledger health must not let one
+# symbol—or a non-entry infrastructure check—block another symbol's entry.
+REQUIRED_ENTRY_GATES=("dhan_authenticated","mapping_fresh",
+    "opening_candle_complete","live_switch")
 REQUIRED_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 REQUIRED_EOD_EXIT_GATES=("dhan_authenticated","ledger_healthy")
 ENTRY_MAX_ATTEMPTS=2

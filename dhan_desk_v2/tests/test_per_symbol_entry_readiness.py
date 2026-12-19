@@ -64,18 +64,18 @@ def test_entry_gate_is_per_symbol_not_aggregate():
     store = Store()
     broker = Broker()
     readiness = lambda: {
-        "dhan_authenticated": True, "ledger_healthy": True,
+        "dhan_authenticated": True, "ledger_healthy": False,
         "mapping_fresh": False, "opening_candle_complete": False,
-        "market_feed_fresh": True, "market_window": True,
+        "market_feed_fresh": False, "market_window": False,
         "live_switch": True,
         "symbol_readiness": {
-            "A": {"dhan_authenticated": True, "ledger_healthy": True,
+            "A": {"dhan_authenticated": True, "ledger_healthy": False,
                   "mapping_fresh": True, "opening_candle_complete": True,
-                  "market_feed_fresh": True, "market_window": True,
+                  "market_feed_fresh": False, "market_window": False,
                   "live_switch": True},
-            "B": {"dhan_authenticated": True, "ledger_healthy": True,
+            "B": {"dhan_authenticated": True, "ledger_healthy": False,
                   "mapping_fresh": False, "opening_candle_complete": False,
-                  "market_feed_fresh": True, "market_window": True,
+                  "market_feed_fresh": False, "market_window": False,
                   "live_switch": True},
         },
     }

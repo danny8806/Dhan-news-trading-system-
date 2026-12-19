@@ -92,7 +92,7 @@ def test_entry_retries_once_after_explicit_rejection():
     assert len(broker.calls)==2
 
 
-def test_entry_fails_closed_when_a_required_operational_gate_is_missing():
+def test_entry_is_not_blocked_by_market_feed_freshness_gate():
     now=datetime(2026,12,18,9,20,tzinfo=IST)
     store=Store()
     broker=Broker()
@@ -103,8 +103,8 @@ def test_entry_fails_closed_when_a_required_operational_gate_is_missing():
     stamp=now.astimezone(ZoneInfo("UTC"))
     runtime.on_tick(Tick("12345",Decimal("100"),stamp,1,stamp))
     result=runtime.on_tick(Tick("12345",Decimal("101"),stamp,1,stamp))
-    assert result[0]["status"]=="BLOCKED"
-    assert broker.calls==[]
+    assert result[0]["status"]=="ACKNOWLEDGED"
+    assert len(broker.calls)==1
 
 
 def test_eod_timer_submits_without_a_market_tick_and_unknown_is_not_retried():
