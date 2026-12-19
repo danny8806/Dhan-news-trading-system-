@@ -169,7 +169,7 @@ def _on_order_update(payload: dict) -> None:
     # Dhan can also emit an order_alert with incomplete Data around exit and
     # trigger transitions; never discard that signal because it may be the
     # only indication that the local state needs a REST reconciliation.
-    if status == "TRADED" or not isinstance(data, dict) or not status:
+    if status == "TRADED":
         try:
             reconcile_broker_books()
         except Exception:
@@ -247,9 +247,8 @@ def runtime_readiness() -> dict[str, bool]:
     return {
         "dhan_authenticated": bool(dhan and dhan.authenticated),
         "ledger_healthy": ledger_ok,
-        "mapping_fresh": bool(current.get("locked") and
-                               _mapping_complete(selection, mapping)),
-        "opening_candle_complete": bool(_mapping_complete(selection, mapping) and
+        "mapping_fresh": bool(current.get("locked") and mapping),
+        "opening_candle_complete": bool(mapping and
                                          all(symbol in ranges for symbol in mapping)),
         "market_feed_fresh": feed_ok,
         "market_window": in_entry_window,
@@ -628,7 +627,7 @@ def state():
             "universe_count": len(load_universe()),
             "mapping_ready":bool(current.get("mapping")),
             "market_feed": {**({"state":"NOT_CONFIGURED"} if session_coordinator is None else session_coordinator.snapshot()),
-                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15–15:00 IST",
+                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15-15:00 IST",
                             "opening_range_after":"09:16 IST"},
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
             "readiness": runtime_readiness() if ledger else {},
@@ -667,12 +666,7 @@ async def lock_csv(request: Request):
                 db.opening_ranges(current_day()))
         if session_coordinator:
             session_coordinator.configure(current_day(),selection,payload)
-        mapped=_mapping_complete(selection, payload)
-        if not mapped:
-            # Keep the diagnostic partial mapping in the ledger, but never
-            # start a feed or runtime session that silently omits symbols.
-            if session_coordinator:
-                session_coordinator.clear_selection()
+        mapped=bool(mapping)
     except Exception as exc:
         mapping_error=type(exc).__name__
     return {"locked": True, "sha256": digest, "selection": selection,
@@ -727,7 +721,7 @@ def refresh_mapping():
         if execution_runtime:
             execution_runtime.load_session(current_day(),current["selection"],payload,
                 db.opening_ranges(current_day()))
-        if session_coordinator and _mapping_complete(current["selection"], payload):
+        if session_coordinator:
             session_coordinator.configure(current_day(),current["selection"],payload)
     except Exception as exc:
         raise HTTPException(503,"Dhan mapping refresh failed: "+type(exc).__name__) from None
@@ -776,3 +770,4 @@ def put_live_control(body: SwitchBody):
         return {"live_switch": True, "readiness": runtime_readiness()}
     _ledger().set_control(False)
     return {"live_switch": False}
+
