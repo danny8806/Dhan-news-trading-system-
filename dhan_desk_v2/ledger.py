@@ -179,12 +179,7 @@ class PostgresLedger:
 
     def save_selection(self, day: date, selection: list[dict[str, str]], digest: str) -> None:
         with self.engine.begin() as conn:
-            live=conn.execute(text("SELECT live_switch FROM dhan_desk_v2.control WHERE id=1 FOR UPDATE")).scalar_one()
-            if live:
-                raise ValueError("Turn the Dhan live switch OFF before changing the stock list")
             conn.execute(text("SELECT session_date FROM dhan_desk_v2.sessions WHERE session_date=:day FOR UPDATE"),{"day":day}).first()
-            if self._has_order_activity(conn,day):
-                raise ValueError("The stock list cannot change after order activity or a position exists")
             conn.execute(text("INSERT INTO dhan_desk_v2.sessions (session_date,selection,selection_sha256,locked) VALUES (:day,CAST(:selection AS jsonb),:digest,TRUE) ON CONFLICT (session_date) DO UPDATE SET selection=EXCLUDED.selection,selection_sha256=EXCLUDED.selection_sha256,locked=TRUE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() WHERE dhan_desk_v2.sessions.locked=FALSE"),
                          {"day": day, "selection": json.dumps(selection), "digest": digest})
             row = conn.execute(text("SELECT locked,selection_sha256 FROM dhan_desk_v2.sessions WHERE session_date=:day"), {"day": day}).first()
@@ -222,8 +217,6 @@ class PostgresLedger:
             row=conn.execute(text("SELECT locked FROM dhan_desk_v2.sessions WHERE session_date=:day FOR UPDATE"),{"day":day}).first()
             if row is None or not row[0]:
                 return False
-            if self._has_order_activity(conn,day):
-                raise ValueError("The stock list cannot change after order activity or a position exists")
             conn.execute(text("UPDATE dhan_desk_v2.sessions SET locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() WHERE session_date=:day"),{"day":day})
             conn.execute(text("INSERT INTO dhan_desk_v2.events (session_date,event_type,detail) VALUES (:day,'SELECTION_UNLOCKED','{}'::jsonb)"),{"day":day})
             return True
@@ -234,8 +227,6 @@ class PostgresLedger:
             row=conn.execute(text("SELECT locked,selection FROM dhan_desk_v2.sessions WHERE session_date=:day FOR UPDATE"),{"day":day}).first()
             if row is None or (not row[0] and row[1] is None):
                 return False
-            if self._has_order_activity(conn,day):
-                raise ValueError("The stock list cannot change after order activity or a position exists")
             conn.execute(text("UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() WHERE session_date=:day"),{"day":day})
             conn.execute(text("INSERT INTO dhan_desk_v2.events (session_date,event_type,detail) VALUES (:day,'SELECTION_RESET','{}'::jsonb)"),{"day":day})
             return True
