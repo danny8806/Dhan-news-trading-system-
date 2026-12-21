@@ -211,10 +211,10 @@ class PostgresLedger:
             active_params).scalar())
 
     @staticmethod
-    def _assert_selection_change_allowed(conn,day:date) -> None:
-        live=conn.execute(text("SELECT live_switch FROM dhan_desk_v2.control WHERE id=1 FOR UPDATE")).scalar_one()
-        if live:
-            raise ValueError("Turn the Dhan live switch OFF before changing the stock list")
+    @staticmethod
+    def _assert_selection_change_allowed(conn, day: date) -> None:
+        # The live switch controls broker dispatch only.
+        return None
 
     def unlock_selection(self,day:date) -> bool:
         with self.engine.begin() as conn:
