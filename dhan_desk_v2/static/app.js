@@ -509,7 +509,6 @@ function csvStatsHtml(counts) {
 
 function renderCsvEditorState() {
   if (!state) return;
-  const liveOn = false;
   const selection = state.selection || {};
   const locked = Boolean(selection.locked);
   const input = $("csvInput");
