@@ -266,22 +266,14 @@ class PostgresLedger:
             session = conn.execute(text(
                 "SELECT selection,locked,updated_at FROM dhan_desk_v2.sessions "
                 "WHERE session_date=:day FOR UPDATE"), {"day": day}).first()
-            has_newer = bool(
-                session and (session[1] or session[0] is not None)
-                and session[2] and session[2] > reset_at)
-            if has_newer:
-                outcome = "SKIPPED_NEWER_SELECTION"
-            elif self._has_order_activity(conn, day):
-                raise ValueError("Scheduled reset blocked by order activity or an open position")
-            else:
-                conn.execute(text(
-                    "INSERT INTO dhan_desk_v2.sessions (session_date) VALUES (:day) "
-                    "ON CONFLICT (session_date) DO NOTHING"), {"day": day})
-                conn.execute(text(
-                    "UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,"
-                    "locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() "
-                    "WHERE session_date=:day"), {"day": day})
-                outcome = "RESET"
+            conn.execute(text(
+                "INSERT INTO dhan_desk_v2.sessions (session_date) VALUES (:day) "
+                "ON CONFLICT (session_date) DO NOTHING"), {"day": day})
+            conn.execute(text(
+                "UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,"
+                "locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() "
+                "WHERE session_date=:day"), {"day": day})
+            outcome = "RESET"
             conn.execute(text(
                 "INSERT INTO dhan_desk_v2.session_resets(session_date,reset_at,outcome) "
                 "VALUES (:day,:reset_at,:outcome)"),
