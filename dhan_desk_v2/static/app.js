@@ -511,7 +511,6 @@ function renderCsvEditorState() {
   if (!state) return;
   const selection = state.selection || {};
   const locked = Boolean(selection.locked);
-  const liveOn = Boolean(state.live_switch);
   const input = $("csvInput");
   const info = validateCsvText(input.value);
   $("csvStats").innerHTML = csvStatsHtml(info.counts);
@@ -557,13 +556,12 @@ function renderPreparationControls() {
   const selection = state.selection || {};
   const locked = Boolean(selection.locked);
   const rows = selectedRows();
-  const liveOn = Boolean(state.live_switch);
   const input = $("csvInput");
 
-  input.disabled = locked || liveOn;
-  $("csvFile").disabled = locked || liveOn;
-  $("csvFileLabel").classList.toggle("is-disabled", locked || liveOn);
-  $("csvFileLabel").setAttribute("aria-disabled", String(locked || liveOn));
+  input.disabled = locked;
+  $("csvFile").disabled = locked;
+  $("csvFileLabel").classList.toggle("is-disabled", locked);
+  $("csvFileLabel").setAttribute("aria-disabled", String(locked));
 
   const csvText = rows.length
     ? "symbol,direction\n" + rows.map(row => `${row.symbol},${row.direction}`).join("\n")
@@ -576,10 +574,10 @@ function renderPreparationControls() {
   }
 
   const info = validateCsvText(input.value);
-  $("lockList").disabled = locked || liveOn || csvBusy || info.status !== "valid";
-  $("unlockList").disabled = !locked || liveOn || csvBusy;
-  $("resetList").disabled = !rows.length || liveOn || csvBusy;
-  $("refreshMapping").disabled = !locked || liveOn || csvBusy;
+  $("lockList").disabled = locked || csvBusy || info.status !== "valid";
+  $("unlockList").disabled = !locked || csvBusy;
+  $("resetList").disabled = !rows.length || csvBusy;
+  $("refreshMapping").disabled = !locked || csvBusy;
 
   const listState = $("listState");
   listState.textContent = locked ? "Session list locked"
@@ -1876,7 +1874,7 @@ $("csvInput").addEventListener("input", () => {
 });
 
 $("lockList").addEventListener("click", async () => {
-  if (!state || csvBusy || state.live_switch || (state.selection || {}).locked) return;
+  if (!state || csvBusy || (state.selection || {}).locked) return;
   const raw = $("csvInput").value;
   const info = validateCsvText(raw);
   if (info.status !== "valid") {
@@ -1908,7 +1906,7 @@ $("lockList").addEventListener("click", async () => {
 });
 
 $("unlockList").addEventListener("click", () => {
-  if (!state || csvBusy || state.live_switch || !(state.selection || {}).locked) return;
+  if (!state || csvBusy || !(state.selection || {}).locked) return;
   const rows = selectedRows().length;
   openConfirm({
     kicker: "Session selection",
@@ -1928,7 +1926,7 @@ $("unlockList").addEventListener("click", () => {
 });
 
 $("resetList").addEventListener("click", () => {
-  if (!state || csvBusy || state.live_switch || !selectedRows().length) return;
+  if (!state || csvBusy || !selectedRows().length) return;
   const rows = selectedRows().length;
   openConfirm({
     kicker: "Session selection",
@@ -1950,7 +1948,7 @@ $("resetList").addEventListener("click", () => {
 });
 
 $("refreshMapping").addEventListener("click", async () => {
-  if (!state || csvBusy || state.live_switch || !(state.selection || {}).locked) return;
+  if (!state || csvBusy || !(state.selection || {}).locked) return;
   csvBusy = true;
   renderPreparationControls();
   try {
