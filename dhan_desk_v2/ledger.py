@@ -205,11 +205,10 @@ class PostgresLedger:
         placeholders = ", ".join(f":active_{index}"
                                  for index in range(len(ACTIVE_ORDER_STATUSES)))
         return bool(conn.execute(text(
-            "SELECT EXISTS(SELECT 1 FROM dhan_desk_v2.order_intents WHERE session_date=:day) "
-            "OR EXISTS(SELECT 1 FROM dhan_desk_v2.positions) "
+            "SELECT EXISTS(SELECT 1 FROM dhan_desk_v2.positions) "
             "OR EXISTS(SELECT 1 FROM dhan_desk_v2.order_intents "
             f"WHERE status IN ({placeholders}))"),
-            {"day": day, **active_params}).scalar())
+            active_params).scalar())
 
     @staticmethod
     def _assert_selection_change_allowed(conn,day:date) -> None:
