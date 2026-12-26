@@ -30,13 +30,14 @@ def _configured_stale_seconds() -> float:
 class DhanSessionCoordinator:
     def __init__(self, *, api, ledger, clock=lambda:datetime.now(IST),
                  feed_factory=FeedSupervisor, on_tick_callback=None,
-                 on_opening_range_callback=None):
+                 on_opening_range_callback=None, settings_provider=None):
         self.api=api
         self.ledger=ledger
         self.clock=clock
         self.feed_state="WAITING_FOR_MAPPING"
         self.on_tick_callback=on_tick_callback
         self.on_opening_range_callback=on_opening_range_callback
+        self.settings_provider=settings_provider
         self._guard=threading.RLock()
         self._stop=threading.Event()
         self._candle_thread:threading.Thread|None=None
@@ -71,6 +72,13 @@ class DhanSessionCoordinator:
         # Keep workers warm across batches. Creating a new executor for every
         # five-symbol batch adds avoidable thread startup latency at 09:16.
         self._candle_pool=self._new_candle_pool()
+
+    def _orb_minutes(self) -> int:
+        settings=self.settings_provider() if self.settings_provider else None
+        if settings is None:
+            return 1
+        settings.validate()
+        return settings.orb_custom_minutes if settings.orb_minutes==0 else settings.orb_minutes
 
     @staticmethod
     def _new_candle_pool() -> ThreadPoolExecutor:
@@ -204,7 +212,13 @@ class DhanSessionCoordinator:
         attempts:dict[str,int]={}
         while not stop.is_set():
             now=self.clock().astimezone(IST)
-            if now.date()!=day or now.time()>=time(9,30):
+            orb_minutes=self._orb_minutes()
+            settings=self.settings_provider() if self.settings_provider else None
+            entry_end=time.fromisoformat(settings.entry_end) if settings else time(9,30)
+            orb_end_minute=9*60+15+orb_minutes
+            orb_end=time(orb_end_minute//60,orb_end_minute%60)
+            stop_at=max(time(9,30),entry_end,orb_end)
+            if now.date()!=day or now.time()>stop_at:
                 return
             if now.time()>=time(9,16,1):
                 with self._guard:
@@ -216,9 +230,11 @@ class DhanSessionCoordinator:
                     log_event(logger, logging.WARNING, "dhan.opening_candle",
                               stage="opening_candle_ledger", error=exc, retry_count=0,
                               final_outcome="EXISTING_LOOKUP_FAILED")
-                pending={symbol:row for symbol,row in mapping.items() if symbol not in existing}
+                pending={symbol:row for symbol,row in mapping.items()
+                         if symbol not in existing or
+                         int(existing[symbol].get("minutes",1))!=orb_minutes}
                 # Drop retry items that were resolved elsewhere or are no longer mapped.
-                retry_queue=[symbol for symbol in retry_queue if symbol in pending and symbol not in existing]
+                retry_queue=[symbol for symbol in retry_queue if symbol in pending]
                 if not pending and not retry_queue:
                     return
                 fresh=[symbol for symbol in pending if symbol not in attempted]
@@ -296,7 +312,8 @@ class DhanSessionCoordinator:
         payload=self.api.opening_candle(row["security_id"],day.isoformat())
         if stop.is_set():
             return None
-        return row["security_id"],extract_opening_range(payload,day,self.clock())
+        minutes=self._orb_minutes()
+        return row["security_id"],extract_opening_range(payload,day,self.clock(),minutes)
 
     def snapshot(self) -> dict:
         with self._guard:

@@ -8,7 +8,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 
 SYMBOL = re.compile(r"[A-Z0-9&_-]{1,30}\Z")
 # Dhan's NSE_EQ ticker socket accepts at most 500 instruments per connection.
@@ -57,6 +57,28 @@ class DeskSettings:
     stop_mode: str = "OFF"
     stop_percent: Decimal = Decimal("1")
     eod_time: str = "15:00"
+    orb_minutes: int = 1
+    orb_custom_minutes: int = 1
+    entry_start: str = "09:16"
+    entry_end: str = "09:30"
+    entry_end_inclusive: bool = False
+    long_stop_percent: Decimal = Decimal("1")
+    short_stop_percent: Decimal = Decimal("1")
+    trail_enabled: bool = False
+    long_trail_percent: Decimal = Decimal("1")
+    short_trail_percent: Decimal = Decimal("1")
+    trail_reference: str = "CLOSE"
+    trail_minutes: int = 1
+    trail_custom_minutes: int = 1
+    trail_activation: str = "IMMEDIATE"
+    trail_activation_percent: Decimal = Decimal("0.5")
+    trail_with_orb: bool = False
+    target_enabled: bool = False
+    target_percent: Decimal = Decimal("1")
+    break_even_enabled: bool = False
+    break_even_percent: Decimal = Decimal("0.5")
+    timed_exit: str = ""
+    same_candle_rule: str = "STOP_FIRST"
 
     def validate(self) -> "DeskSettings":
         if self.size_mode not in {"QUANTITY", "CAPITAL"}:
@@ -65,9 +87,11 @@ class DeskSettings:
             raise ValueError("quantity must be between 1 and 100000")
         if not self.capital_per_stock.is_finite() or self.capital_per_stock <= 0:
             raise ValueError("capital_per_stock must be positive")
+        if self.size_mode == "CAPITAL" and self.capital_per_stock < Decimal("1"):
+            raise ValueError("capital_per_stock must be at least 1")
         if self.trigger_mode not in {"SIGNAL_DIRECTION", "FIRST_CROSS_ANY_DIRECTION"}:
             raise ValueError("unsupported ORB trigger mode")
-        if self.stop_mode not in {"OFF", "ORB_HIGH_LOW", "PERCENT"}:
+        if self.stop_mode not in {"OFF", "ORB_HIGH_LOW", "PERCENT", "BOTH"}:
             raise ValueError("unsupported stop mode")
         if not self.stop_percent.is_finite() or not Decimal("0.1") <= self.stop_percent <= Decimal("20"):
             raise ValueError("stop_percent must be between 0.1 and 20")
@@ -76,6 +100,40 @@ class DeskSettings:
         # the exit path is broker/API driven and must not depend on a tick.
         if not re.fullmatch(r"(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:[0-2][0-9]|15:30)", self.eod_time):
             raise ValueError("eod_time must be between 09:17 and 15:30 IST")
+        if self.orb_minutes not in {1, 2, 3, 5, 0} or self.trail_minutes not in {1, 2, 3, 5, 0}:
+            raise ValueError("ORB and trail timeframe must be 1, 2, 3, 5, custom (0), or tick (trail only)")
+        if not 1 <= self.orb_custom_minutes <= 120 or not 1 <= self.trail_custom_minutes <= 120:
+            raise ValueError("custom timeframes must be between 1 and 120 minutes")
+        if self.trail_reference not in {"HIGH_LOW", "CLOSE", "TICK"}:
+            raise ValueError("trail_reference must be HIGH_LOW, CLOSE, or TICK")
+        if self.trail_activation not in {"IMMEDIATE", "FAVORABLE_MOVE"}:
+            raise ValueError("unsupported trail activation")
+        if self.same_candle_rule not in {"STOP_FIRST", "TARGET_FIRST"}:
+            raise ValueError("same_candle_rule must be STOP_FIRST or TARGET_FIRST")
+        if (not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self.entry_start)
+                or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self.entry_end)):
+            raise ValueError("entry window times must use HH:MM")
+        if self.entry_start >= self.entry_end:
+            raise ValueError("entry_start must be earlier than entry_end")
+        orb_minutes = self.orb_custom_minutes if self.orb_minutes == 0 else self.orb_minutes
+        orb_complete = 9 * 60 + 15 + orb_minutes
+        entry_end_minute = int(self.entry_end[:2]) * 60 + int(self.entry_end[3:])
+        if entry_end_minute <= orb_complete:
+            raise ValueError("entry_end must be after the selected ORB completion time")
+        if self.timed_exit and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self.timed_exit):
+            raise ValueError("timed_exit must use HH:MM")
+        for key in ("long_stop_percent", "short_stop_percent", "long_trail_percent", "short_trail_percent", "target_percent", "break_even_percent", "trail_activation_percent"):
+            value = getattr(self, key)
+            if not value.is_finite() or value < 0 or value >= 100:
+                raise ValueError(f"{key} must be between 0 and 100")
+        if self.stop_mode in {"PERCENT", "BOTH"} and min(self.long_stop_percent,self.short_stop_percent) <= 0:
+            raise ValueError("long and short stop percentages must be positive when percent stops are enabled")
+        if self.trail_enabled and min(self.long_trail_percent,self.short_trail_percent) <= 0:
+            raise ValueError("long and short trail percentages must be positive when trailing is enabled")
+        if self.target_enabled and self.target_percent <= 0:
+            raise ValueError("target_percent must be positive when target is enabled")
+        if self.trail_activation == "FAVORABLE_MOVE" and self.trail_activation_percent <= 0:
+            raise ValueError("trail activation move must be positive")
         return self
 
 
@@ -103,21 +161,32 @@ def orb_cross(*, previous: Decimal, current: Decimal, high: Decimal, low: Decima
 
 
 def stop_price(*, direction: str, fill: Decimal, mode: str, percent: Decimal,
-               orb_high: Decimal, orb_low: Decimal) -> Decimal | None:
+               orb_high: Decimal, orb_low: Decimal, tick_size: Decimal = Decimal("0.05"),
+               long_percent: Decimal | None = None, short_percent: Decimal | None = None) -> Decimal | None:
     if mode == "OFF":
         return None
+    if not tick_size.is_finite() or tick_size <= 0:
+        raise ValueError("tick_size must be positive")
     if fill <= 0 or direction not in {"LONG", "SHORT"}:
         raise ValueError("valid filled position required")
     if mode == "ORB_HIGH_LOW":
         value = orb_low if direction == "LONG" else orb_high
-    elif mode == "PERCENT":
+    elif mode in {"PERCENT", "BOTH"}:
+        percent = (long_percent if direction == "LONG" else short_percent) or percent
         if not percent.is_finite() or percent <= 0 or percent >= 100:
             raise ValueError("invalid stop percentage")
         ratio = percent / Decimal(100)
-        value = fill * (Decimal(1) - ratio if direction == "LONG" else Decimal(1) + ratio)
+        pct = fill * (Decimal(1) - ratio if direction == "LONG" else Decimal(1) + ratio)
+        if mode == "BOTH":
+            boundary = orb_low if direction == "LONG" else orb_high
+            value = max(pct, boundary) if direction == "LONG" else min(pct, boundary)
+        else:
+            value = pct
     else:
         raise ValueError("unsupported stop mode")
-    return value.quantize(Decimal("0.01"))
+    rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
+    units = (value / tick_size).to_integral_value(rounding=rounding)
+    return units * tick_size
 
 
 def quantity_for(price: Decimal, settings: DeskSettings) -> int:

@@ -8,7 +8,7 @@ import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -30,9 +30,9 @@ ENTRY_WINDOW_END=time(9,30)
 # symbol—or a non-entry infrastructure check—block another symbol's entry.
 REQUIRED_ENTRY_GATES=("dhan_authenticated","mapping_fresh",
     "opening_candle_complete","live_switch")
-# Exit and scheduled EOD dispatch are independent per position. A ledger
+# Exit and scheduled EOD dispatch are independent per position.  A ledger
 # health/readiness failure must not prevent another symbol from being closed;
-# that symbol's broker submission and reconciliation report its own outcome.
+# the broker call and reconciliation path handle that symbol's failure.
 REQUIRED_EXIT_GATES=("dhan_authenticated",)
 REQUIRED_EOD_EXIT_GATES=("dhan_authenticated",)
 ENTRY_MAX_ATTEMPTS=2
@@ -74,6 +74,9 @@ class Position:
     opening_high: Decimal
     opening_low: Decimal
     stop_price: Decimal | None
+    favorable_extreme: Decimal | None = None
+    target_price: Decimal | None = None
+    initial_stop_price: Decimal | None = None
 
 
 class DhanExecutionRuntime:
@@ -94,11 +97,13 @@ class DhanExecutionRuntime:
         self._guard=threading.RLock()
         self._previous:dict[str,Decimal]={}
         self._last_tick_meta:dict[str,tuple[int,datetime]]={}
+        self._last_market_time:dict[str,datetime]={}
         self._ranges:dict[str,dict]={}
         self._mappings:dict[str,dict]={}
         self._mapping_by_id:dict[str,str]={}
         self._signals:dict[str,dict]={}
         self._positions:dict[str,Position]={}
+        self._trail_candles:dict[str,tuple[int,Decimal,Decimal,Decimal]]={}
         self._settings_cache:DeskSettings|None=None
         self._closed=threading.Event()
         self._worker_errors:list[str]=[]
@@ -125,30 +130,21 @@ class DhanExecutionRuntime:
             security_id = str(row.get("security_id", "")).strip()
             if not security_id.isdecimal() or int(security_id) <= 0:
                 raise ValueError(f"Dhan mapping for {symbol} has an invalid security_id")
+            if "tick_size" in row:
+                try:
+                    tick_size = Decimal(str(row["tick_size"]))
+                except (InvalidOperation, ValueError):
+                    raise ValueError(f"Dhan mapping for {symbol} has an invalid tick_size") from None
+                if not tick_size.is_finite() or tick_size <= 0:
+                    raise ValueError(f"Dhan mapping for {symbol} has an invalid tick_size")
             if security_id in by_id and by_id[security_id] != symbol:
                 raise ValueError(
                     f"Duplicate Dhan security_id mapping for {by_id[security_id]} and {symbol}")
             cleaned[str(symbol)] = dict(row)
+            if "tick_size" in row:
+                cleaned[str(symbol)]["tick_size"] = str(tick_size)
             by_id[security_id] = str(symbol)
         return cleaned, by_id
-
-    def _include_position_mappings(self, positions) -> None:
-        """Keep carried positions addressable by ticks even off-selection.
-
-        Open positions are live risk carried across sessions; their symbol and
-        security id must remain mapped for stop/EOD evaluation and manual
-        close even after the new session configured a different CSV list.
-        Caller must hold ``self._guard``.
-        """
-        for position in positions:
-            symbol = str(getattr(position, "symbol", "") or "")
-            security_id = str(getattr(position, "security_id", "") or "").strip()
-            if not symbol or not security_id:
-                continue
-            if security_id not in self._mapping_by_id:
-                self._mapping_by_id[security_id] = symbol
-            if symbol not in self._mappings:
-                self._mappings[symbol] = {"symbol": symbol, "security_id": security_id}
 
     def load_session(self, session_date:date, signals:list[dict], mappings:dict,
                      opening_ranges:dict[str,dict]|None=None) -> None:
@@ -158,15 +154,11 @@ class DhanExecutionRuntime:
             self._mappings=cleaned_mappings
             self._mapping_by_id=mapping_by_id
             self._ranges=dict(opening_ranges or {})
-            # ``None`` asks the ledger for every open position, including one
-            # carried overnight from an earlier session that has not been
-            # reconciled away yet.
-            positions=list(self.store.open_positions(None))
-            self._include_position_mappings(positions)
-            self._positions={p.symbol:p for p in positions}
+            self._positions={p.symbol:p for p in self.store.open_positions(session_date)}
             self._settings_cache=None
             self._previous.clear()
             self._last_tick_meta.clear()
+            self._last_market_time.clear()
             self._session_date=session_date
         log_event(logger, logging.INFO, "dhan.session.loaded", stage="session_load",
                   retry_count=0, final_outcome="LOADED", signals=len(self._signals),
@@ -194,6 +186,7 @@ class DhanExecutionRuntime:
             self._ranges.clear()
             self._previous.clear()
             self._last_tick_meta.clear()
+            self._last_market_time.clear()
             self._mappings = keep_mappings
             self._mapping_by_id = {str(row["security_id"]): symbol
                                    for symbol, row in keep_mappings.items()}
@@ -219,25 +212,12 @@ class DhanExecutionRuntime:
         with self._guard:
             self._settings_cache=None
 
-    def latest_ticks(self) -> dict[str, dict]:
-        """Return the latest accepted in-memory price per mapped symbol."""
-        with self._guard:
-            output: dict[str, dict] = {}
-            for symbol, price in self._previous.items():
-                meta = self._last_tick_meta.get(symbol)
-                output[symbol] = {
-                    "price": float(price),
-                    "received_at": meta[1].isoformat() if meta else None,
-                    "generation": meta[0] if meta else None,
-                }
-            return output
-
     def refresh_positions(self) -> None:
         """Refresh the hot position cache after broker-book reconciliation."""
         with self._guard:
-            positions=list(self.store.open_positions(None))
-            self._include_position_mappings(positions)
-            self._positions={p.symbol:p for p in positions}
+            session=getattr(self,"_session_date",None)
+            if session is not None:
+                self._positions={p.symbol:p for p in self.store.open_positions(session)}
 
     def _settings(self) -> DeskSettings:
         if self._settings_cache is None:
@@ -348,7 +328,7 @@ class DhanExecutionRuntime:
         record={"intent_id":intent_id,"correlation_id":correlation_id,
             "intent_type":kind,"session_date":session.isoformat(),"symbol":symbol,
             "security_id":security_id,"direction":direction,"quantity":quantity,
-            "position_id":position_id,"status":"RESERVED","reason":reason}
+            "position_id":position_id,"status":"RESERVED"}
         if not self.store.reserve_intent(record):
             log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
                       stage="order_reserve", retry_count=0,
@@ -357,7 +337,8 @@ class DhanExecutionRuntime:
         checks=self.readiness()
         # Mapping and opening-range readiness are per-symbol. A failed symbol
         # must not inherit the aggregate false state and block healthy symbols.
-        # Global gates remain shared and are enforced for every entry.
+        # Global gates (authentication, ledger, feed, window, live switch)
+        # remain shared and are still enforced for every entry.
         if kind == "ENTRY":
             per_symbol = checks.get("symbol_readiness", {}).get(symbol)
             if isinstance(per_symbol, dict):
@@ -371,7 +352,7 @@ class DhanExecutionRuntime:
                       stage="order_gates", error="ReadinessGateFailed", retry_count=0,
                       final_outcome="BLOCKED_BEFORE_SEND", intent_type=kind,
                       failed_gates=",".join(failed))
-            return {"status":"BLOCKED","intent_id":intent_id,"failed_gates":failed}
+            return {"status":"BLOCKED","intent_id":intent_id}
         if kind=="ENTRY" and self._closed.is_set():
             self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"reason":"runtime_stopping"})
             log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
@@ -403,15 +384,9 @@ class DhanExecutionRuntime:
                           stage="broker_order", error=exc, retry_count=attempt,
                           final_outcome="SUBMISSION_UNKNOWN", intent_type=kind)
                 return {"status":"SUBMISSION_UNKNOWN","intent_id":intent_id,"attempts":attempt}
-            order_id = ""
-            status = ""
-            if isinstance(result, dict):
-                raw_order_id = result.get("orderId") or result.get("order_id") or ""
-                if (isinstance(raw_order_id, (str, int))
-                        and not isinstance(raw_order_id, bool)):
-                    order_id = str(raw_order_id).strip()
-                status = str(result.get("orderStatus") or result.get("status") or "").upper()
-            if status in {"REJECTED", "FAILED"}:
+            order_id=str(result.get("orderId") or result.get("order_id") or "") if isinstance(result,dict) else ""
+            status=str(result.get("orderStatus") or result.get("status") or "").upper() if isinstance(result,dict) else ""
+            if not order_id and status in {"REJECTED","FAILED"}:
                 if attempt < attempts:
                     self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
                     self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
@@ -468,6 +443,19 @@ class DhanExecutionRuntime:
                       error="NonFiniteOrNonPositivePrice", retry_count=0,
                       final_outcome="IGNORED_INVALID_PRICE")
             return results
+        try:
+            exchange_at=getattr(tick,"exchange_time",None)
+            if not isinstance(exchange_at,datetime):
+                raise TypeError("Tick exchange_time must be a datetime")
+            market_at=(exchange_at.astimezone(IST) if exchange_at.tzinfo else
+                       exchange_at.replace(tzinfo=timezone.utc).astimezone(IST))
+        except Exception as exc:
+            with self._guard:
+                self._invalid_ticks += 1
+            log_event(logger,logging.WARNING,"dhan.tick",
+                      symbol=self._symbol_hint(raw_security_id),stage="tick_validate",
+                      error=exc,retry_count=0,final_outcome="IGNORED_INVALID_TIMESTAMP")
+            return results
         now_utc=now.astimezone(timezone.utc)
         try:
             received=getattr(tick,"received_at",None)
@@ -505,19 +493,36 @@ class DhanExecutionRuntime:
                              received.replace(tzinfo=timezone.utc) if received is not None
                              else now_utc)
                 prior_meta=self._last_tick_meta.get(symbol)
+                prior_market_at=self._last_market_time.get(symbol)
                 previous=self._previous.get(symbol)
+                if prior_market_at is not None and market_at < prior_market_at:
+                    return results
                 if (prior_meta is None or prior_meta[0]!=generation
                         or (received_dt-prior_meta[1]).total_seconds()>5):
                     previous=None
                 self._previous[symbol]=current
                 self._last_tick_meta[symbol]=(generation,received_dt)
+                self._last_market_time[symbol]=market_at
                 signal=self._signals.get(symbol)
                 orb=self._ranges.get(symbol)
                 settings=self._settings()
                 position=self._positions.get(symbol)
                 has_open_position=bool(position and position.quantity)
-                if (signal and orb and not has_open_position and previous is not None
-                        and ENTRY_WINDOW_START<=now.time()<ENTRY_WINDOW_END):
+                requested_orb_minutes=(settings.orb_custom_minutes if settings.orb_minutes==0
+                                       else settings.orb_minutes)
+                range_matches=(orb is not None and
+                    int(orb.get("minutes",1))==requested_orb_minutes)
+                in_entry_window=(time.fromisoformat(settings.entry_start)<=market_at.time()
+                    and (market_at.time()<=time.fromisoformat(settings.entry_end)
+                         if settings.entry_end_inclusive
+                         else market_at.time()<time.fromisoformat(settings.entry_end)))
+                previous_in_window=(prior_market_at is not None and
+                    time.fromisoformat(settings.entry_start)<=prior_market_at.time()
+                    and (prior_market_at.time()<=time.fromisoformat(settings.entry_end)
+                         if settings.entry_end_inclusive
+                         else prior_market_at.time()<time.fromisoformat(settings.entry_end)))
+                if (signal and range_matches and not has_open_position and previous is not None
+                        and in_entry_window and previous_in_window):
                     direction=orb_cross(previous=previous,current=current,
                         high=Decimal(str(orb["high"])),low=Decimal(str(orb["low"])),
                         signal_direction=signal["direction"],trigger_mode=settings.trigger_mode)
@@ -532,11 +537,69 @@ class DhanExecutionRuntime:
                         continue
                     should_exit=False
                     reason=""
-                    if pos.stop_price is not None:
-                        stop=Decimal(str(pos.stop_price))
-                        should_exit=(current<=stop if pos.direction=="LONG" else current>=stop)
+                    active_stop=pos.stop_price
+                    if settings.trail_enabled or settings.break_even_enabled:
+                        extreme=pos.favorable_extreme or pos.average_fill
+                        trail_ref=settings.trail_reference
+                        update_extreme=None
+                        if trail_ref=="TICK":
+                            update_extreme=current
+                        else:
+                            frame=settings.trail_custom_minutes if settings.trail_minutes==0 else settings.trail_minutes
+                            minute_index=(market_at.hour*60+market_at.minute-9*60-15)//frame
+                            bar=self._trail_candles.get(pos.symbol)
+                            if bar is None or bar[0]!=minute_index:
+                                if bar is not None:
+                                    update_extreme=(bar[1] if pos.direction=="LONG" else bar[2]) if trail_ref=="HIGH_LOW" else bar[3]
+                                self._trail_candles[pos.symbol]=(minute_index,current,current,current)
+                            else:
+                                self._trail_candles[pos.symbol]=(minute_index,max(bar[1],current),min(bar[2],current),current)
+                        if update_extreme is not None:
+                            extreme=max(extreme,update_extreme) if pos.direction=="LONG" else min(extreme,update_extreme)
+                        be_extreme=max(pos.favorable_extreme or pos.average_fill,current) if pos.direction=="LONG" else min(pos.favorable_extreme or pos.average_fill,current)
+                        be_favorable=((be_extreme-pos.average_fill)/pos.average_fill*100
+                                      if pos.direction=="LONG" else
+                                      (pos.average_fill-be_extreme)/pos.average_fill*100)
+                        favorable=(extreme-pos.average_fill)/pos.average_fill*100 if pos.direction=="LONG" else (pos.average_fill-extreme)/pos.average_fill*100
+                        activated=(settings.trail_activation=="IMMEDIATE" or favorable>=settings.trail_activation_percent)
+                        if settings.trail_enabled and activated:
+                            pct=settings.long_trail_percent if pos.direction=="LONG" else settings.short_trail_percent
+                            candidate=extreme*(Decimal(1)-pct/100 if pos.direction=="LONG" else Decimal(1)+pct/100)
+                            if settings.trail_with_orb:
+                                boundary=pos.opening_low if pos.direction=="LONG" else pos.opening_high
+                                candidate=max(candidate,boundary) if pos.direction=="LONG" else min(candidate,boundary)
+                            tick=Decimal(str(self._mappings.get(pos.symbol, {}).get("tick_size", "0.05")))
+                            rounding=ROUND_CEILING if pos.direction=="LONG" else ROUND_FLOOR
+                            candidate=(candidate/tick).to_integral_value(rounding=rounding)*tick
+                            active_stop=(max(x for x in (active_stop,candidate) if x is not None) if pos.direction=="LONG" else min(x for x in (active_stop,candidate) if x is not None))
+                        if settings.break_even_enabled and be_favorable>=settings.break_even_percent:
+                            be=pos.average_fill
+                            active_stop=(max(x for x in (active_stop,be) if x is not None) if pos.direction=="LONG" else min(x for x in (active_stop,be) if x is not None))
+                        updated=Position(**{**pos.__dict__,"favorable_extreme":extreme,"stop_price":active_stop})
+                        self._positions[pos.symbol]=updated
+                        if hasattr(self.store,"update_position_state"):
+                            self.store.update_position_state(pos.position_id, active_stop, extreme)
+                        if active_stop!=pos.stop_price:
+                            log_event(logger,logging.INFO,"dhan.stop.update",symbol=pos.symbol,stage="tick_trail",retry_count=0,final_outcome="TIGHTENED",side=pos.direction,reference_price=str(extreme),stop_price=str(active_stop),timestamp=now.isoformat())
+                        pos=updated
+                    stop_hit=(active_stop is not None and
+                        (current<=active_stop if pos.direction=="LONG" else current>=active_stop))
+                    target_hit=(pos.target_price is not None and
+                        (current>=pos.target_price if pos.direction=="LONG" else current<=pos.target_price))
+                    if stop_hit and target_hit:
+                        should_exit=True
+                        reason=("STOP_LOSS" if settings.same_candle_rule=="STOP_FIRST" else "TARGET")
+                    elif stop_hit:
+                        should_exit=True
                         reason="STOP_LOSS"
-                    if now.time()>=time.fromisoformat(settings.eod_time):
+                    elif target_hit:
+                        should_exit=True
+                        reason="TARGET"
+                    if (not should_exit and settings.timed_exit and
+                            now.time()>=time.fromisoformat(settings.timed_exit)):
+                        should_exit=True
+                        reason="TIMED_EXIT"
+                    if not should_exit and now.time()>=time.fromisoformat(settings.eod_time):
                         should_exit=True
                         reason="EOD"
                     if should_exit:
@@ -578,7 +641,9 @@ class DhanExecutionRuntime:
         now=self.clock().astimezone(IST)
         try:
             with self._guard:
-                if now.time()<time.fromisoformat(self._settings().eod_time):
+                session=getattr(self,"_session_date",None)
+                settings=self._settings()
+                if session is None:
                     return []
                 positions=list(self._positions.values())
         except Exception as exc:
@@ -589,80 +654,43 @@ class DhanExecutionRuntime:
         for pos in positions:
             if not pos.quantity:
                 continue
+            reason=("EOD" if now.time()>=time.fromisoformat(settings.eod_time) else
+                    "TIMED_EXIT" if settings.timed_exit and now.time()>=time.fromisoformat(settings.timed_exit) else None)
+            if reason is None:
+                continue
             try:
                 result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
                     security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
-                    quantity=pos.quantity,position_id=pos.position_id,reason="EOD")
-                result["reason"]="EOD"
+                    quantity=pos.quantity,position_id=pos.position_id,reason=reason)
+                result["reason"]=reason
                 results.append(result)
             except Exception as exc:
                 log_event(logger, logging.ERROR, "dhan.order", symbol=pos.symbol,
                           stage="eod_exit_dispatch", error=exc, retry_count=0,
-                          final_outcome="ISOLATED", reason="EOD")
-                results.append({"status":"ERROR","symbol":pos.symbol,"reason":"EOD",
+                          final_outcome="ISOLATED", reason=reason)
+                results.append({"status":"ERROR","symbol":pos.symbol,"reason":reason,
                                 "error":type(exc).__name__})
         return results
-
-    def manual_close(self, position_id: str, fallback: dict | None = None) -> dict:
-        """Dispatch a broker-routed exit for an operator-selected live position.
-
-        This only creates/reserves the durable exit intent and submits the
-        broker order.  The position is never deleted here; reconciliation must
-        observe a terminal broker fill before the ledger archives it.
-        """
-        with self._guard:
-            live = next((p for p in self._positions.values()
-                         if p.position_id == position_id), None)
-        if live is not None:
-            if live.quantity <= 0:
-                return {"status": "NOT_FOUND", "position_id": position_id}
-            return self._dispatch(kind="EXIT", session=live.session_date,
-                symbol=live.symbol, security_id=live.security_id,
-                direction="SHORT" if live.direction == "LONG" else "LONG",
-                quantity=live.quantity, position_id=live.position_id,
-                reason="MANUAL")
-        if not fallback:
-            return {"status": "NOT_FOUND", "position_id": position_id}
-        try:
-            session = date.fromisoformat(str(fallback["session_date"]))
-            symbol = str(fallback["symbol"])
-            security_id = str(fallback["security_id"])
-            direction = str(fallback["direction"]).upper()
-            quantity = int(fallback["quantity"])
-        except (KeyError, TypeError, ValueError):
-            return {"status": "INVALID_POSITION", "position_id": position_id}
-        if (not symbol or not security_id or direction not in {"LONG", "SHORT"}
-                or quantity <= 0):
-            return {"status": "INVALID_POSITION", "position_id": position_id}
-        return self._dispatch(kind="EXIT", session=session, symbol=symbol,
-            security_id=security_id,
-            direction="SHORT" if direction == "LONG" else "LONG",
-            quantity=quantity, position_id=position_id, reason="MANUAL")
 
     def confirm_fill(self, *, intent_id:str, position_id:str, session_date:date,
                      symbol:str, security_id:str, direction:str, quantity:int,
                      average_fill:Decimal, opening_high:Decimal, opening_low:Decimal,
                      intent_status:str = "FILLED", intent_detail:dict | None = None) -> Position:
-        def positive_finite(value) -> Decimal | None:
-            try:
-                parsed = (value if isinstance(value, Decimal)
-                          else Decimal(str(value)))
-            except (InvalidOperation, TypeError, ValueError):
-                return None
-            return parsed if parsed.is_finite() and parsed > 0 else None
-
-        fill = positive_finite(average_fill)
-        high = positive_finite(opening_high)
-        low = positive_finite(opening_low)
-        if (not isinstance(quantity, int) or isinstance(quantity, bool)
-                or quantity <= 0 or direction not in {"LONG", "SHORT"}
-                or fill is None or high is None or low is None or high <= low):
+        if (not isinstance(quantity,int) or isinstance(quantity,bool) or quantity<=0
+                or direction not in {"LONG","SHORT"}
+                or not all(isinstance(x,Decimal) and x.is_finite() and x>0
+                           for x in (average_fill,opening_high,opening_low))
+                or opening_low>=opening_high):
             raise ValueError("Only broker-confirmed positive fills can create a position")
         settings=self._settings()
-        stop=stop_price(direction=direction,fill=fill,mode=settings.stop_mode,
-            percent=settings.stop_percent,orb_high=high,orb_low=low)
+        tick_size=Decimal(str(self._mappings.get(symbol, {}).get("tick_size", "0.05")))
+        stop=stop_price(direction=direction,fill=average_fill,mode=settings.stop_mode,
+            percent=settings.stop_percent,long_percent=settings.long_stop_percent,
+            short_percent=settings.short_stop_percent,orb_high=opening_high,orb_low=opening_low,
+            tick_size=tick_size)
+        target=(average_fill*(Decimal(1)+settings.target_percent/100 if direction=="LONG" else Decimal(1)-settings.target_percent/100) if settings.target_enabled else None)
         position=Position(position_id,session_date,symbol,security_id,direction,quantity,
-            fill,high,low,stop)
+            average_fill,opening_high,opening_low,stop,average_fill,target,stop)
         self.store.confirm_position(intent_id,position)
         if intent_status != "FILLED":
             self.store.update_intent(intent_id, intent_status,

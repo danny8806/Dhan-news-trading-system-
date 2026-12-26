@@ -28,3 +28,10 @@ def test_partial_mapping_keeps_valid_symbols_when_one_symbol_fails():
         {"ABC", "BAD"}, {"ABC", "BAD"})
     assert mapping["ABC"].security_id == "1"
     assert errors == {"BAD": "exact NSE_EQ equity mapping missing"}
+
+
+def test_instrument_tick_size_is_read_from_master():
+    header = HEADER.rstrip() + ",SEM_TICK_SIZE\n"
+    mapping = parse_master(header + "NSE,E,EQUITY,1,ABC,0.01\n",
+                           {"ABC"}, {"ABC"})
+    assert mapping["ABC"].tick_size == "0.01"

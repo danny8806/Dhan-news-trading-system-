@@ -9,13 +9,13 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime, time as day_time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from datetime import date, datetime, time as day_time, timedelta
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
@@ -26,7 +26,7 @@ from dhan_desk_v2.instrument_map import DhanInstrumentMaster
 from dhan_desk_v2.ledger import PostgresLedger
 from dhan_desk_v2.observability import log_event
 from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
-from dhan_desk_v2.runtime import DhanExecutionRuntime, REQUIRED_ENTRY_GATES
+from dhan_desk_v2.runtime import DhanExecutionRuntime
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.order_update import OrderUpdateSupervisor
 from dhan_desk_v2.nse_calendar import is_regular_session, previous_regular_session
@@ -97,7 +97,7 @@ def scheduled_reset_target(now: datetime):
     # point back at the previous session, which must not be reset again.
     if (day_time(7, 0) <= now.time() < day_time(9, 15)
             and is_regular_session(now.date())):
-        target = current_day()
+        target = previous_regular_session(now.date())
         return target, datetime.combine(target, day_time(7, 0), IST), "MORNING_FALLBACK"
     return None
 
@@ -121,64 +121,6 @@ def _mapping_complete(selection, mapping) -> bool:
                     if isinstance(row, dict)]
     return len(rows) == len(security_ids) == len(set(security_ids)) and all(
         value.isdecimal() and int(value) > 0 for value in security_ids)
-
-
-def _coerce_session_day(value, default: date) -> date:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    if value:
-        try:
-            return date.fromisoformat(str(value)[:10])
-        except ValueError:
-            pass
-    return default
-
-
-def _augment_feed_mapping(db, mapping) -> tuple[dict, list[dict]]:
-    """Include carried open-position symbols in the runtime/feed mapping.
-
-    Open positions from earlier sessions remain live risk even when the new
-    session's CSV selected different symbols, so their security ids must stay
-    subscribed and mapped until broker reconciliation closes them.
-    """
-    augmented = {str(symbol): dict(row) for symbol, row in (mapping or {}).items()
-                 if isinstance(row, dict)}
-    used_ids = {str(row.get("security_id") or "") for row in augmented.values()}
-    extras: list[dict] = []
-    rows = _state_call(db, "list_positions", default=[])
-    if isinstance(rows, list):
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            symbol = str(row.get("symbol") or "")
-            security_id = str(row.get("security_id") or "").strip()
-            if (not symbol or symbol in augmented
-                    or not security_id.isdecimal() or int(security_id) <= 0
-                    or security_id in used_ids):
-                continue
-            augmented[symbol] = {"symbol": symbol, "security_id": security_id}
-            used_ids.add(security_id)
-            direction = str(row.get("direction") or "LONG").upper()
-            extras.append({"symbol": symbol,
-                           "direction": direction if direction in {"LONG", "SHORT"} else "LONG"})
-    return augmented, extras
-
-
-def _apply_session_configuration(db, day: date, selection, mapping, ranges) -> None:
-    augmented_mapping, extras = _augment_feed_mapping(db, mapping)
-    if execution_runtime:
-        execution_runtime.load_session(day, selection, augmented_mapping, ranges)
-    if session_coordinator and augmented_mapping:
-        feed_selection = [dict(row) for row in (selection or [])
-                          if isinstance(row, dict)]
-        selected = {str(row.get("symbol") or "") for row in feed_selection}
-        for row in extras:
-            if row["symbol"] not in selected:
-                feed_selection.append(dict(row))
-                selected.add(row["symbol"])
-        session_coordinator.configure(day, feed_selection, augmented_mapping)
 
 
 def load_universe() -> set[str]:
@@ -226,7 +168,8 @@ def ensure_runtime_components() -> bool:
     if session_coordinator is None:
         session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
             on_tick_callback=_runtime_tick,
-            on_opening_range_callback=_runtime_opening_range)
+            on_opening_range_callback=_runtime_opening_range,
+            settings_provider=runtime_settings)
     if order_update_supervisor is None:
         supervisor = OrderUpdateSupervisor(
             dhan.client_id, dhan.feed_token, _on_order_update, _on_order_update_state)
@@ -243,8 +186,9 @@ def ensure_runtime_components() -> bool:
             day = current_day()
             selection = saved.get("selection") or []
             mapping = saved["mapping"]
-            _apply_session_configuration(ledger, day, selection, mapping,
-                                         ledger.opening_ranges(day))
+            execution_runtime.load_session(day, selection, mapping,
+                                           ledger.opening_ranges(day))
+            session_coordinator.configure(day, selection, mapping)
         except Exception as exc:
             # The service remains available; the next mapping refresh can retry.
             log_event(logger, logging.ERROR, "dhan.startup", stage="session_restore",
@@ -297,7 +241,7 @@ def _on_order_update(payload: dict) -> None:
     # Dhan can also emit an order_alert with incomplete Data around exit and
     # trigger transitions; never discard that signal because it may be the
     # only indication that the local state needs a REST reconciliation.
-    if status in {"TRADED", "FILLED", "PART_TRADED", "PARTIALLY_FILLED"}:
+    if status == "TRADED":
         try:
             reconcile_broker_books()
         except Exception as exc:
@@ -366,10 +310,12 @@ def runtime_settings() -> DeskSettings:
         trigger_mode=str(saved.get("trigger_mode", "SIGNAL_DIRECTION")),
         stop_mode=str(saved.get("stop_mode", "OFF")),
         stop_percent=Decimal(str(saved.get("stop_percent", "1"))),
-        eod_time=str(saved.get("eod_time", "15:00")))
+        eod_time=str(saved.get("eod_time", "15:00")),
+        **{k: saved[k] for k in ("orb_minutes","orb_custom_minutes","entry_start","entry_end","entry_end_inclusive","trail_enabled","trail_reference","trail_minutes","trail_custom_minutes","trail_activation","trail_with_orb","target_enabled","break_even_enabled","timed_exit","same_candle_rule") if k in saved},
+        **{k: Decimal(str(saved[k])) for k in ("long_stop_percent","short_stop_percent","long_trail_percent","short_trail_percent","trail_activation_percent","target_percent","break_even_percent") if k in saved})
 
 
-def runtime_readiness() -> dict:
+def runtime_readiness() -> dict[str, bool | float | None]:
     day = current_day()
     try:
         current = ledger.session(day) if ledger else {}
@@ -398,8 +344,15 @@ def runtime_readiness() -> dict:
     except Exception:
         feed_snapshot = {}
     feed_age = feed_snapshot.get("last_tick_age_seconds")
-    now_minutes = datetime.now(IST).hour * 60 + datetime.now(IST).minute
-    in_entry_window = 9 * 60 + 16 <= now_minutes < 9 * 60 + 30
+    try:
+        settings = runtime_settings()
+    except Exception:
+        settings = DeskSettings()
+    now = datetime.now(IST).time()
+    entry_start = datetime.strptime(settings.entry_start, "%H:%M").time()
+    entry_end = datetime.strptime(settings.entry_end, "%H:%M").time()
+    in_entry_window = (entry_start <= now <= entry_end if settings.entry_end_inclusive
+                       else entry_start <= now < entry_end)
     feed_ok = bool(session_coordinator and session_coordinator.feed_state == "CONNECTED" and
                    (not in_entry_window or (feed_age is not None and feed_age <= 90)))
     order_message_age = None
@@ -410,18 +363,14 @@ def runtime_readiness() -> dict:
     dhan_ok = bool(dhan and dhan.authenticated)
     selected_symbols = {str(row.get("symbol", "")).upper()
                        for row in (selection or []) if isinstance(row, dict)}
-    mapping_by_symbol = {str(symbol).upper(): row
-                         for symbol, row in (mapping or {}).items()}
     id_counts: dict[str, int] = {}
-    for row in mapping_by_symbol.values():
+    for row in (mapping or {}).values():
         if isinstance(row, dict):
             security_id = str(row.get("security_id", ""))
             id_counts[security_id] = id_counts.get(security_id, 0) + 1
-    ranges_by_symbol = {str(symbol).upper(): row
-                        for symbol, row in (ranges or {}).items()}
     symbol_readiness: dict[str, dict[str, bool]] = {}
     for symbol in selected_symbols:
-        row = mapping_by_symbol.get(symbol)
+        row = mapping.get(symbol) if isinstance(mapping, dict) else None
         security_id = str(row.get("security_id", "")) if isinstance(row, dict) else ""
         mapping_ok = (bool(current.get("locked")) and security_id.isdecimal()
                       and int(security_id) > 0 and id_counts.get(security_id) == 1)
@@ -429,7 +378,7 @@ def runtime_readiness() -> dict:
             "dhan_authenticated": dhan_ok,
             "ledger_healthy": ledger_ok,
             "mapping_fresh": mapping_ok,
-            "opening_candle_complete": bool(mapping_ok and symbol in ranges_by_symbol),
+            "opening_candle_complete": bool(mapping_ok and symbol in ranges),
             "market_feed_fresh": feed_ok,
             "market_window": in_entry_window,
             "live_switch": live_switch,
@@ -448,11 +397,12 @@ def runtime_readiness() -> dict:
                                     time.monotonic() - last_broker_books_monotonic <= 45.0 and
                                     not last_broker_books_error),
         "live_switch": live_switch,
-        # Entry dispatch consumes this per-symbol map. Aggregate fields remain
-        # useful for dashboard/health reporting and may be false when only a
-        # subset of selected symbols is ready.
+        # Entry dispatch consumes this per-symbol map. The aggregate fields
+        # remain useful for dashboard/health reporting and may be false when
+        # only a subset of selected symbols is ready.
         "symbol_readiness": symbol_readiness,
     }
+
 
 def _runtime_tick(tick) -> None:
     if execution_runtime is not None:
@@ -505,87 +455,6 @@ def _book_value(row: dict, *keys, default=None):
     return default
 
 
-def _book_decimal(value) -> Decimal | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        parsed = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-    return parsed if parsed.is_finite() else None
-
-
-def _positive_book_decimal(value) -> Decimal | None:
-    parsed = _book_decimal(value)
-    return parsed if parsed is not None and parsed > 0 else None
-
-
-def _book_order_key(row: dict | None) -> str:
-    if not isinstance(row, dict):
-        return ""
-    return str(_book_value(row, "orderId", "OrderId", "orderNo", "OrderNo",
-                           "order_id", default="") or "")
-
-
-def _intent_reason(intent: dict) -> str | None:
-    payload = intent.get("payload")
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except ValueError:
-            payload = None
-    if isinstance(payload, dict) and payload.get("reason") is not None:
-        return str(payload["reason"])
-    reason = intent.get("reason")
-    return str(reason) if reason is not None else None
-
-
-def _book_exit_price(intent: dict, order: dict | None, trades: list[dict]) -> Decimal | None:
-    """Extract a fill price only from explicit broker trade/order fields."""
-    keys = {k for k in (
-        str(intent.get("broker_order_id") or ""), _book_order_key(order)) if k}
-    correlation = str(intent.get("correlation_id") or "")
-    matched: list[dict] = []
-    for trade in trades:
-        if not isinstance(trade, dict):
-            continue
-        trade_order = _book_order_key(trade)
-        trade_correlation = str(_book_value(
-            trade, "correlationId", "CorrelationId", "correlation_id", default="") or "")
-        if (trade_order and trade_order in keys) or (
-                correlation and trade_correlation == correlation):
-            matched.append(trade)
-    weighted_quantity = Decimal("0")
-    weighted_value = Decimal("0")
-    last_price = None
-    for trade in matched:
-        price = None
-        for key in ("tradedPrice", "TradedPrice", "averagePrice", "AveragePrice",
-                    "avgPrice", "AvgPrice", "tradePrice", "fillPrice", "price"):
-            price = _positive_book_decimal(_book_value(trade, key, default=None))
-            if price is not None:
-                break
-        if price is None:
-            continue
-        last_price = price
-        quantity = _positive_book_decimal(_book_value(
-            trade, "tradedQuantity", "TradedQuantity", "tradedQty", "quantity",
-            "qty", default=None))
-        if quantity is not None:
-            weighted_quantity += quantity
-            weighted_value += price * quantity
-    if weighted_quantity > 0:
-        return (weighted_value / weighted_quantity).quantize(Decimal("0.0001"))
-    if last_price is not None:
-        return last_price.quantize(Decimal("0.0001"))
-    for key in ("averagePrice", "AveragePrice", "avgPrice", "AvgPrice",
-                "tradedPrice", "TradedPrice", "fillPrice", "FillPrice"):
-        price = _positive_book_decimal(_book_value(order or {}, key, default=None))
-        if price is not None:
-            return price.quantize(Decimal("0.0001"))
-    return None
-
-
 def reconcile_broker_books() -> None:
     """Resolve acknowledged/unknown intents from Dhan's durable books."""
     global last_broker_books_monotonic, last_broker_books_error
@@ -616,7 +485,6 @@ def reconcile_broker_books() -> None:
         refresh_positions()
     orders=_book_rows(books.get("orders"))
     positions=_book_rows(books.get("positions"))
-    trades=_book_rows(books.get("trades")) or []
     if orders is None or positions is None:
         last_broker_books_error = "MalformedBooks"
         log_event(logger, logging.WARNING, "dhan.reconcile", stage="broker_books_validate",
@@ -634,26 +502,15 @@ def reconcile_broker_books() -> None:
         except (TypeError, ValueError):
             continue
     open_positions = getattr(ledger, "open_positions", None)
-    local_positions = ({position.position_id: position
-                        for position in open_positions(None)}
+    local_positions = ({position.position_id: position for position in open_positions(day)}
                        if open_positions else {})
-    ranges_by_day = {day: ledger.opening_ranges(day)}
-
-    def _ranges_for(intent_day: date):
-        if intent_day not in ranges_by_day:
-            ranges_by_day[intent_day] = ledger.opening_ranges(intent_day) or {}
-        return ranges_by_day[intent_day]
-
-    settle_exit = getattr(ledger, "settle_position_exit", None)
-    for intent in ledger.pending_intents(None):
+    ranges=ledger.opening_ranges(day)
+    for intent in ledger.pending_intents(day):
         try:
-            intent_day = _coerce_session_day(intent.get("session_date"), day)
-            intent_status = str(intent.get("status") or "").upper()
             correlation=str(intent.get("correlation_id") or "")
             broker_order=str(intent.get("broker_order_id") or "")
-            order=next((row for row in orders if
-                        (broker_order and str(_book_value(row, "orderId", "OrderId", "orderNo", "OrderNo", "order_id", default="")) == broker_order)
-                        or (correlation and str(_book_value(row, "correlationId", "CorrelationId", "correlation_id", default="")) == correlation)),None)
+            order=next((row for row in orders if str(_book_value(row, "orderId", "OrderId", "orderNo", "OrderNo", "order_id", default="")) == broker_order
+                        or str(_book_value(row, "correlationId", "CorrelationId", "correlation_id", default="")) == correlation),None)
             status=str(_book_value(order or {}, "orderStatus", "OrderStatus", "status", "Status", default="").upper())
             if intent.get("intent_type")=="EXIT":
                 position_id=intent.get("position_id")
@@ -667,50 +524,22 @@ def reconcile_broker_books() -> None:
                 # the local position; otherwise a transient/partial book read
                 # could make the system forget a live position.
                 if status in {"REJECTED", "CANCELLED", "EXPIRED"}:
-                    if str(intent.get("status") or "").upper() != "EXIT_FAILED":
-                        ledger.update_intent(intent["intent_id"], "EXIT_FAILED",
-                                             {"broker_status": status,
-                                              "manual_action_required": True})
+                    ledger.update_intent(intent["intent_id"], "EXIT_FAILED",
+                                         {"broker_status": status, "manual_action_required": True})
                 elif status in {"TRADED", "FILLED"} and remaining == 0:
-                    exit_price = _book_exit_price(intent, order, trades)
                     if position_id:
-                        if callable(settle_exit):
-                            settle_exit(position_id=position_id,
-                                        intent_id=intent["intent_id"],
-                                        exit_price=exit_price,
-                                        exit_reason=_intent_reason(intent),
-                                        terminal=True)
-                        else:
-                            closer = getattr(ledger, "close_position", None)
-                            if closer:
-                                closer(position_id)
+                        ledger.close_position(position_id)
                     ledger.update_intent(intent["intent_id"],"FILLED",{"reconciled":True})
-                elif (status in {"TRADED", "FILLED", "PART_TRADED", "PARTIALLY_FILLED"}
-                      and local and broker_position
-                      and 0 < remaining < local.quantity):
-                    # A partial exit needs an explicit non-zero broker position.
-                    # Absence from the position snapshot is not proof of a fill,
-                    # and remaining<=0 must never leave a zero-quantity open row.
-                    exit_price = _book_exit_price(intent, order, trades)
-                    if callable(settle_exit):
-                        settle_exit(position_id=position_id,
-                                    intent_id=intent["intent_id"],
-                                    exit_price=exit_price,
-                                    exit_reason=_intent_reason(intent),
-                                    terminal=False, remaining_quantity=remaining)
-                    else:
-                        updater = getattr(ledger, "update_position_quantity", None)
-                        if updater:
-                            updater(position_id, remaining)
+                elif status in {"TRADED", "FILLED", "PART_TRADED", "PARTIALLY_FILLED"} and local and remaining < local.quantity:
+                    updater = getattr(ledger, "update_position_quantity", None)
+                    if updater:
+                        updater(position_id, remaining)
                     ledger.update_intent(intent["intent_id"], "EXIT_PARTIAL",
                                          {"remaining_quantity": remaining,
                                           "manual_action_required": remaining > 0})
                 continue
             if status in {"REJECTED","CANCELLED","EXPIRED"}:
                 ledger.update_intent(intent["intent_id"],status,{"broker_status":status})
-                continue
-            if intent_status in {"BLOCKED_BEFORE_SEND", "RESERVED"}:
-                # Never-sent intents must never bind an unrelated broker position.
                 continue
             broker_position=position_by_security.get(str(intent.get("security_id")))
             if not broker_position:
@@ -720,15 +549,15 @@ def reconcile_broker_books() -> None:
             average=(_book_value(broker_position, "buyAvg", "BuyAvg") if direction=="LONG" else
                      _book_value(broker_position, "sellAvg", "SellAvg"))
             average=average or _book_value(broker_position, "costPrice", "CostPrice", "averagePrice", "AveragePrice")
-            opening=_ranges_for(intent_day).get(intent["symbol"])
+            opening=ranges.get(intent["symbol"])
             if not net or average is None or not opening:
                 continue
             position_id=str(_book_value(broker_position, "positionId", "PositionId", default=None) or
-                            f"{intent_day.isoformat()}-{intent['symbol']}-{intent['intent_id'][:12]}")
+                            f"{day.isoformat()}-{intent['symbol']}-{intent['intent_id'][:12]}")
             target_quantity=int(intent.get("quantity") or 0)
             fill_status="FILLED" if target_quantity and abs(net) >= target_quantity else "PARTIAL"
             execution_runtime.confirm_fill(intent_id=intent["intent_id"],position_id=position_id,
-                session_date=intent_day,symbol=intent["symbol"],security_id=str(intent["security_id"]),
+                session_date=day,symbol=intent["symbol"],security_id=str(intent["security_id"]),
                 direction=direction,quantity=abs(net),average_fill=Decimal(str(average)),
                 opening_high=Decimal(str(opening["high"])),opening_low=Decimal(str(opening["low"])),
                 intent_status=fill_status,
@@ -876,7 +705,7 @@ def runtime_worker() -> None:
             feed_state = session_coordinator.feed_state if session_coordinator else "NOT_CONFIGURED"
             if feed_state != "CONNECTED" and time.monotonic() - last_fallback_poll >= 1.05:
                 try:
-                    positions = ledger.open_positions(None)
+                    positions = ledger.open_positions(current_day())
                     ids = [position.security_id for position in positions if position.quantity]
                     if ids:
                         last_fallback_poll = time.monotonic()
@@ -1003,325 +832,28 @@ class SettingsBody(BaseModel):
     stop_mode: str = "OFF"
     stop_percent: Decimal = Decimal("1")
     eod_time: str = "15:00"
-
-
-def _configured_tick_stale_seconds() -> float:
-    try:
-        configured = float(os.environ.get("DHAN_STALE_TICK_SECONDS", "90"))
-    except ValueError:
-        configured = 90.0
-    return max(1.0, min(3600.0, configured))
-
-
-def _safe_float(value) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        parsed = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-    return float(parsed) if parsed.is_finite() else None
-
-
-def _age_seconds(value, now: datetime | None = None) -> float | None:
-    if value is None:
-        return None
-    try:
-        stamp = value if isinstance(value, datetime) else datetime.fromisoformat(
-            str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=IST)
-    moment = now or datetime.now(IST)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=IST)
-    return round(max(0.0, (moment - stamp).total_seconds()), 2)
-
-
-def _state_call(db, name: str, *args, default=None, **kwargs):
-    method = getattr(db, name, None)
-    if not callable(method):
-        return default
-    try:
-        return method(*args, **kwargs)
-    except Exception as exc:
-        log_event(logger, logging.WARNING, "dhan.dashboard", stage="state_" + name,
-                  error=exc, retry_count=0, final_outcome="QUERY_FAILED")
-        return default
-
-
-def _entry_ready(readiness: dict) -> bool:
-    return all(readiness.get(key) is True for key in REQUIRED_ENTRY_GATES)
-
-
-def _ticks_payload(db, day: date, now: datetime) -> dict[str, dict]:
-    normalized: dict[str, dict] = {}
-    ledger_ticks = _state_call(db, "latest_ticks", day, default={})
-    if isinstance(ledger_ticks, dict):
-        for symbol, row in ledger_ticks.items():
-            if not isinstance(row, dict):
-                continue
-            price = _safe_float(row.get("price"))
-            normalized[str(symbol)] = {
-                "price": price,
-                "security_id": row.get("security_id"),
-                "exchange_at": row.get("exchange_at"),
-                "received_at": row.get("received_at"),
-                "age_seconds": _age_seconds(row.get("received_at"), now),
-                "generation": row.get("feed_generation"),
-                "source": "LEDGER",
-            }
-    runtime_ticks = None
-    if execution_runtime is not None:
-        getter = getattr(execution_runtime, "latest_ticks", None)
-        if callable(getter):
-            try:
-                runtime_ticks = getter()
-            except Exception as exc:
-                log_event(logger, logging.WARNING, "dhan.dashboard",
-                          stage="state_runtime_ticks", error=exc, retry_count=0,
-                          final_outcome="QUERY_FAILED")
-    if isinstance(runtime_ticks, dict):
-        for symbol, row in runtime_ticks.items():
-            if not isinstance(row, dict):
-                continue
-            price = _safe_float(row.get("price"))
-            if price is None:
-                continue
-            existing = normalized.get(str(symbol), {})
-            received_at = row.get("received_at") or existing.get("received_at")
-            normalized[str(symbol)] = {
-                **existing,
-                "price": price,
-                "received_at": received_at,
-                "age_seconds": _age_seconds(received_at, now),
-                "generation": (row.get("generation") if row.get("generation") is not None
-                               else existing.get("generation")),
-                "source": "RUNTIME",
-            }
-    return normalized
-
-
-def _positions_payload(db, day: date, ticks: dict[str, dict], now: datetime) -> list[dict]:
-    # Every row in the positions table is live open risk, including positions
-    # carried from an earlier session; the dashboard must never hide them.
-    rows = _state_call(db, "list_positions", default=[])
-    if not isinstance(rows, list):
-        return []
-    stale_limit = _configured_tick_stale_seconds()
-    exit_getter = getattr(db, "position_exit_intent", None)
-    output: list[dict] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        item = dict(row)
-        symbol = str(item.get("symbol") or "")
-        tick = ticks.get(symbol) if isinstance(ticks.get(symbol), dict) else {}
-        mark = _safe_float(tick.get("price"))
-        entry = _safe_float(item.get("average_fill"))
-        quantity = int(item.get("quantity") or 0)
-        direction = str(item.get("direction") or "").upper()
-        pnl = None
-        pnl_percent = None
-        if (mark is not None and entry is not None and entry > 0
-                and quantity > 0 and direction in {"LONG", "SHORT"}):
-            mark_d = Decimal(str(mark))
-            entry_d = Decimal(str(entry))
-            sign = Decimal("1") if direction == "LONG" else Decimal("-1")
-            pnl = float(((mark_d - entry_d) * sign * Decimal(quantity)).quantize(Decimal("0.01")))
-            pnl_percent = float((((mark_d - entry_d) / entry_d) * Decimal("100") * sign)
-                                .quantize(Decimal("0.01")))
-        age = tick.get("age_seconds")
-        item.update({
-            "mark_price": mark,
-            "unrealized_pnl": pnl,
-            "unrealized_pnl_percent": pnl_percent,
-            "tick_received_at": tick.get("received_at"),
-            "tick_age_seconds": age,
-            "mark_stale": bool(mark is not None and
-                               (age is None or age > stale_limit)),
-        })
-        exit_intent = None
-        if callable(exit_getter):
-            try:
-                exit_intent = exit_getter(item.get("position_id"))
-            except Exception as exc:
-                log_event(logger, logging.WARNING, "dhan.dashboard",
-                          stage="state_position_exit_intent", error=exc,
-                          retry_count=0, final_outcome="QUERY_FAILED")
-        if isinstance(exit_intent, dict):
-            item["exit_intent"] = {
-                key: exit_intent.get(key) for key in (
-                    "intent_id", "status", "reason", "manual_action_required",
-                    "updated_at")}
-        else:
-            item["exit_intent"] = None
-        output.append(item)
-    return output
-
-
-def _safe_record_event(db, day: date, event_type: str, detail: dict) -> None:
-    recorder = getattr(db, "record_event", None)
-    if not callable(recorder):
-        return
-    try:
-        recorder(day, event_type, detail)
-    except Exception as exc:
-        log_event(logger, logging.WARNING, "dhan.dashboard",
-                  stage="record_event", error=exc, retry_count=0,
-                  final_outcome="EVENT_PERSIST_FAILED")
-
-
-def _runtime_telemetry() -> dict:
-    if execution_runtime is None:
-        return {}
-    getter = getattr(execution_runtime, "telemetry", None)
-    if not callable(getter):
-        return {}
-    try:
-        telemetry = getter()
-    except Exception as exc:
-        log_event(logger, logging.WARNING, "dhan.dashboard",
-                  stage="state_runtime_telemetry", error=exc, retry_count=0,
-                  final_outcome="QUERY_FAILED")
-        return {}
-    return telemetry if isinstance(telemetry, dict) else {}
-
-
-def _metrics_payload(db, day: date, positions: list[dict]) -> dict:
-    base = _state_call(db, "metrics_for_day", day, default={})
-    if not isinstance(base, dict):
-        base = {}
-    marked = 0
-    unpriced = 0
-    open_pnl = Decimal("0")
-    for row in positions:
-        value = row.get("unrealized_pnl")
-        if value is None:
-            unpriced += 1
-        else:
-            marked += 1
-            open_pnl += Decimal(str(value))
-    if positions and marked == 0:
-        open_value = None
-    else:
-        open_value = float(open_pnl.quantize(Decimal("0.01")))
-    def integer(key: str) -> int:
-        try:
-            return int(base.get(key) or 0)
-        except (TypeError, ValueError):
-            return 0
-    def number(key: str) -> float:
-        parsed = _safe_float(base.get(key))
-        return parsed if parsed is not None else 0.0
-    return {
-        "realized_pnl": number("realized_pnl"),
-        "cumulative_realized_pnl": number("cumulative_realized_pnl"),
-        "open_pnl": open_value,
-        "open_pnl_complete": unpriced == 0,
-        "unpriced_positions": unpriced,
-        "positions_marked": marked,
-        "open_positions": len(positions),
-        "closed_trades": integer("closed_trades"),
-        "winning_trades": integer("winning_trades"),
-        "losing_trades": integer("losing_trades"),
-        "unknown_pnl_exits": integer("unknown_pnl_exits"),
-    }
-
-
-def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
-                      positions: list[dict], ranges: dict, now: datetime):
-    raw_selection = current.get("selection")
-    selection = [row for row in raw_selection if isinstance(row, dict)] \
-        if isinstance(raw_selection, list) else []
-    raw_mapping = current.get("mapping")
-    mapping = raw_mapping if isinstance(raw_mapping, dict) else {}
-    in_window = readiness.get("market_window") is True
-    positions_by_symbol: dict[str, dict] = {}
-    for row in positions:
-        positions_by_symbol.setdefault(row.get("symbol"), row)
-    mapping_rows = []
-    orb_rows = []
-    mapped_count = 0
-    ranges_ready = 0
-    for row in selection:
-        symbol = str(row.get("symbol") or "")
-        direction = str(row.get("direction") or "").upper()
-        raw_map = mapping.get(symbol)
-        map_row = raw_map if isinstance(raw_map, dict) else {}
-        security_id = str(map_row.get("security_id") or "")
-        mapped = bool(security_id.isdecimal() and int(security_id) > 0)
-        if mapped:
-            mapped_count += 1
-        raw_range = ranges.get(symbol) if isinstance(ranges, dict) else None
-        range_row = raw_range if isinstance(raw_range, dict) else None
-        high = _safe_float(range_row.get("high")) if range_row else None
-        low = _safe_float(range_row.get("low")) if range_row else None
-        range_valid = bool(mapped and range_row is not None and high is not None and low is not None)
-        if range_valid:
-            ranges_ready += 1
-        tick = ticks.get(symbol) if isinstance(ticks.get(symbol), dict) else {}
-        last_price = _safe_float(tick.get("price"))
-        tick_age = tick.get("age_seconds")
-        open_position = positions_by_symbol.get(symbol)
-        if not mapped:
-            candle_state = "UNAVAILABLE"
-        elif range_row is None:
-            candle_state = "PENDING"
-        elif not range_valid:
-            candle_state = "INVALID"
-        else:
-            candle_state = "READY"
-        mapping_rows.append({
-            "symbol": symbol, "direction": direction,
-            "security_id": security_id or None, "mapped": mapped,
-            "exchange_segment": map_row.get("exchange_segment"),
-            "instrument": map_row.get("instrument"),
-            "opening_high": high, "opening_low": low,
-            "opening_candle_ready": range_valid,
-            "opening_candle_state": candle_state,
-        })
-        if not mapped:
-            orb_state = "UNMAPPED"
-        elif open_position is not None:
-            orb_state = "IN_POSITION"
-        elif candle_state == "INVALID":
-            orb_state = "INVALID_OPENING_RANGE"
-        elif not range_valid:
-            orb_state = "AWAITING_OPENING_CANDLE"
-        elif last_price is None:
-            orb_state = "AWAITING_TICK"
-        elif not in_window:
-            orb_state = "OUTSIDE_ENTRY_WINDOW"
-        else:
-            orb_state = "MONITORING_ENTRY_WINDOW"
-        orb_rows.append({
-            "symbol": symbol, "direction": direction,
-            "security_id": security_id or None,
-            "opening_high": high, "opening_low": low,
-            "opening_candle_ready": range_valid,
-            "last_price": last_price, "tick_age_seconds": tick_age,
-            "position_id": open_position.get("position_id") if open_position else None,
-            "state": orb_state,
-        })
-    mapping_monitor = {
-        "mapping_complete": bool(selection) and _mapping_complete(selection, mapping),
-        "selected_count": len(selection),
-        "mapped_count": mapped_count,
-        "opening_ranges_ready": ranges_ready,
-        "mapping_sha256": current.get("mapping_sha256"),
-        "mapped_at": current.get("mapped_at"),
-        "symbols": mapping_rows,
-    }
-    orb_monitor = {
-        "entry_window": in_window,
-        "entry_window_start": "09:16",
-        "entry_window_end": "09:30",
-        "opening_candle_ready_after": "09:16",
-        "symbols": orb_rows,
-    }
-    return mapping_monitor, orb_monitor
+    orb_minutes: int = 1
+    orb_custom_minutes: int = 1
+    entry_start: str = "09:16"
+    entry_end: str = "09:30"
+    entry_end_inclusive: bool = False
+    long_stop_percent: Decimal = Decimal("1")
+    short_stop_percent: Decimal = Decimal("1")
+    trail_enabled: bool = False
+    long_trail_percent: Decimal = Decimal("1")
+    short_trail_percent: Decimal = Decimal("1")
+    trail_reference: str = "CLOSE"
+    trail_minutes: int = 1
+    trail_custom_minutes: int = 1
+    trail_activation: str = "IMMEDIATE"
+    trail_activation_percent: Decimal = Decimal("0.5")
+    trail_with_orb: bool = False
+    target_enabled: bool = False
+    target_percent: Decimal = Decimal("1")
+    break_even_enabled: bool = False
+    break_even_percent: Decimal = Decimal("0.5")
+    timed_exit: str = ""
+    same_candle_rule: str = "STOP_FIRST"
 
 
 @app.get("/health")
@@ -1347,10 +879,8 @@ def ready():
         live_switch = False if ledger is None else ledger.read_control()
     except Exception:
         live_switch = False
-    aggregate_checks = {key: value for key, value in checks.items()
-                       if key != "symbol_readiness"}
-    return {"ready": all(value is True for value in aggregate_checks.values()),
-            "checks": checks, "live_switch": live_switch}
+    return {"ready": all(checks.values()), "checks": checks,
+            "live_switch": live_switch}
 
 
 @app.get("/login")
@@ -1432,24 +962,19 @@ def logout(response: Response):
 def state():
     db = _ledger()
     day = current_day()
-    now = datetime.now(IST)
     current = db.session(day)
     readiness = runtime_readiness() if ledger else {}
-    ticks = _ticks_payload(db, day, now)
-    positions = _positions_payload(db, day, ticks, now)
-    raw_ranges = _state_call(db, "opening_ranges", day, default={})
-    ranges = raw_ranges if isinstance(raw_ranges, dict) else {}
-    mapping_monitor, orb_monitor = _monitor_payloads(
-        current, readiness, ticks, positions, ranges, now)
-    orders = _state_call(db, "recent_orders", day, default=[])
-    trades = _state_call(db, "recent_trades", day, default=[])
-    fills = _state_call(db, "recent_fills", day, default=[])
-    events = _state_call(db, "recent_events", day, default=[])
-    history = _state_call(db, "daily_history", default=[])
-    equity = _state_call(db, "equity_curve", default=[])
-    metrics = _metrics_payload(db, day, positions)
-    telemetry = _runtime_telemetry()
-    return {"session_date": day.isoformat(), "server_time": now.isoformat(),
+    open_positions = getattr(db, "open_positions", None)
+    positions = open_positions(day) if open_positions else []
+    position_rows = [{"symbol": p.symbol, "direction": p.direction,
+        "quantity": p.quantity, "average_fill": str(p.average_fill),
+        "initial_stop_price": None if getattr(p, "initial_stop_price", p.stop_price) is None else
+            str(getattr(p, "initial_stop_price", p.stop_price)),
+        "stop_price": None if p.stop_price is None else str(p.stop_price),
+        "favorable_extreme": None if p.favorable_extreme is None else str(p.favorable_extreme),
+        "target_price": None if p.target_price is None else str(p.target_price)}
+        for p in positions]
+    return {"session_date": day.isoformat(), "server_time": datetime.now(IST).isoformat(),
             "selection": current, "settings": db.settings(),
             "live_switch": db.read_control(), "dhan_auth": dict(auth_state),
             "universe_count": len(load_universe()),
@@ -1458,25 +983,10 @@ def state():
                             "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15–15:00 IST",
                             "opening_range_after":"09:16 IST"},
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
+            "positions": position_rows,
             "readiness": readiness,
-            "entry_ready": _entry_ready(readiness),
-            "exit_ready": all(readiness.get(key) is True
-                              for key in ("dhan_authenticated", "ledger_healthy")),
             "ready": bool(execution_runtime and readiness.get("dhan_authenticated") and
-                          readiness.get("mapping_fresh")),
-            "order_update_state": order_update_state,
-            "telemetry": telemetry,
-            "metrics": metrics,
-            "positions": positions,
-            "orders": orders if isinstance(orders, list) else [],
-            "trades": trades if isinstance(trades, list) else [],
-            "fills": fills if isinstance(fills, list) else [],
-            "events": events if isinstance(events, list) else [],
-            "daily_history": history if isinstance(history, list) else [],
-            "equity_curve": equity if isinstance(equity, list) else [],
-            "ticks": ticks,
-            "mapping_monitor": mapping_monitor,
-            "orb_monitor": orb_monitor}
+                          readiness.get("mapping_fresh"))}
 
 
 @app.post("/api/csv/lock", dependencies=[Depends(require_login), Depends(require_origin)])
@@ -1494,12 +1004,7 @@ async def lock_csv(request: Request):
             return {"locked":True,"sha256":digest,"selection":current.get("selection"),
                     "mapping_ready":bool(current.get("mapping")),"duplicate":True}
         raise HTTPException(409, "Unlock the current session list before replacing it")
-    try:
-        db.save_selection(current_day(), selection, digest)
-    except ValueError as exc:
-        log_event(logger, logging.WARNING, "dhan.session", stage="csv_lock",
-                  error=exc, retry_count=0, final_outcome="BLOCKED")
-        raise HTTPException(409, str(exc)) from None
+    db.save_selection(current_day(), selection, digest)
     mapped=False
     mapping_error=None
     mapping_errors={}
@@ -1507,13 +1012,16 @@ async def lock_csv(request: Request):
         mapping, mapping_errors = instrument_master.resolve_partial(
             {x["symbol"] for x in selection}, load_universe())
         payload={symbol:{"symbol":row.symbol,"security_id":row.security_id,
-                         "exchange_segment":row.exchange_segment,"instrument":row.instrument}
+                         "exchange_segment":row.exchange_segment,"instrument":row.instrument,
+                         "tick_size":row.tick_size}
                  for symbol,row in mapping.items()}
         mapping_digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         db.save_mapping(current_day(),payload,mapping_digest)
-        if execution_runtime or session_coordinator:
-            _apply_session_configuration(db, current_day(), selection, payload,
-                                         db.opening_ranges(current_day()))
+        if execution_runtime:
+            execution_runtime.load_session(current_day(),selection,payload,
+                db.opening_ranges(current_day()))
+        if session_coordinator and payload:
+            session_coordinator.configure(current_day(),selection,payload)
         mapped=_mapping_complete(selection, payload)
     except Exception as exc:
         mapping_error=type(exc).__name__
@@ -1584,13 +1092,11 @@ def refresh_mapping():
                  for symbol,row in mapping.items()}
         digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         db.save_mapping(current_day(),payload,digest)
-        if execution_runtime or session_coordinator:
-            _apply_session_configuration(db, current_day(), current["selection"],
-                                         payload, db.opening_ranges(current_day()))
-    except ValueError as exc:
-        log_event(logger, logging.WARNING, "dhan.mapping", stage="mapping_refresh",
-                  error=exc, retry_count=0, final_outcome="BLOCKED")
-        raise HTTPException(409,str(exc)) from None
+        if execution_runtime:
+            execution_runtime.load_session(current_day(),current["selection"],payload,
+                db.opening_ranges(current_day()))
+        if session_coordinator and payload:
+            session_coordinator.configure(current_day(),current["selection"],payload)
     except Exception as exc:
         log_event(logger, logging.ERROR, "dhan.mapping", stage="mapping_refresh",
                   error=exc, retry_count=0, final_outcome="FAILED")
@@ -1613,132 +1119,46 @@ def get_settings():
 @app.put("/api/settings", dependencies=[Depends(require_login), Depends(require_origin)])
 def put_settings(body: SettingsBody):
     db = _ledger()
-    # Live ON controls broker order dispatch only. Settings remain editable
-    # while the operator prepares or adjusts the independent symbol workflows.
+    previous = db.settings()
     try:
         policy = DeskSettings(size_mode=body.size_mode, quantity=body.quantity,
             capital_per_stock=body.capital_per_stock, trigger_mode=body.trigger_mode,
             stop_mode=body.stop_mode, stop_percent=body.stop_percent,
-            eod_time=body.eod_time).validate()
+            eod_time=body.eod_time, **body.model_dump(exclude={"size_mode","quantity","capital_per_stock","trigger_mode","stop_mode","stop_percent","eod_time"})).validate()
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     saved = {"size_mode": policy.size_mode, "quantity": policy.quantity,
              "capital_per_stock": str(policy.capital_per_stock), "trigger_mode": policy.trigger_mode,
              "stop_mode": policy.stop_mode, "stop_percent": str(policy.stop_percent),
-             "eod_time": policy.eod_time}
+             "eod_time": policy.eod_time,
+             **{k: (str(v) if isinstance(v, Decimal) else v) for k,v in body.model_dump(exclude={"size_mode","quantity","capital_per_stock","trigger_mode","stop_mode","stop_percent","eod_time"}).items()}}
     db.update_settings(saved)
     if execution_runtime:
         execution_runtime.invalidate_settings_cache()
+    orb_changed=(str(previous.get("orb_minutes",1))!=str(policy.orb_minutes) or
+                 str(previous.get("orb_custom_minutes",1))!=str(policy.orb_custom_minutes))
+    if orb_changed and session_coordinator:
+        current=db.session(current_day())
+        if current.get("locked") and current.get("selection") and current.get("mapping"):
+            try:
+                session_coordinator.configure(current_day(),current["selection"],current["mapping"])
+            except Exception as exc:
+                log_event(logger,logging.ERROR,"dhan.settings",stage="orb_refresh",
+                          error=exc,retry_count=0,final_outcome="REFRESH_FAILED")
+                raise HTTPException(503,"ORB timeframe saved, but opening-candle refresh failed") from None
     return {"saved": True, "settings": saved}
-
-
-@app.post("/api/positions/{position_id}/close", dependencies=[Depends(require_login), Depends(require_origin)])
-def close_open_position(position_id: str):
-    db = _ledger()
-    day = current_day()
-    rows = _state_call(db, "list_positions", default=[])
-    target = next((dict(row) for row in rows
-                   if isinstance(row, dict) and str(row.get("position_id")) == position_id), None)
-    if target is None:
-        raise HTTPException(404, "Open position not found")
-    if execution_runtime is None:
-        raise HTTPException(503, "Execution runtime is not connected")
-    if dhan is None or not getattr(dhan, "authenticated", False):
-        raise HTTPException(503, "Dhan is not authenticated")
-    existing = _state_call(db, "position_exit_intent", position_id, default=None)
-    if isinstance(existing, dict):
-        existing_status = str(existing.get("status") or "").upper()
-        if existing_status not in {"REJECTED", "EXIT_FAILED", "BLOCKED_BEFORE_SEND"}:
-            raise HTTPException(
-                409, f"An exit for this position is already {existing_status or 'in progress'}")
-    closer = getattr(execution_runtime, "manual_close", None)
-    if not callable(closer):
-        raise HTTPException(503, "Manual close is unavailable")
-    readiness = runtime_readiness()
-    failed = [key for key in ("dhan_authenticated", "ledger_healthy")
-              if readiness.get(key) is not True]
-    if failed:
-        _safe_record_event(db, day, "MANUAL_CLOSE_BLOCKED", {
-            "position_id": position_id, "symbol": target.get("symbol"),
-            "intent_id": None, "failed_gates": failed})
-        raise HTTPException(409, "Exit blocked by readiness gates: " + ", ".join(failed))
-    _safe_record_event(db, day, "MANUAL_CLOSE_REQUESTED", {
-        "position_id": position_id, "symbol": target.get("symbol"),
-        "direction": target.get("direction"), "quantity": target.get("quantity")})
-    try:
-        result = closer(position_id, target)
-    except Exception as exc:
-        log_event(logger, logging.ERROR, "dhan.order", symbol=target.get("symbol"),
-                  stage="manual_close", error=exc, retry_count=0,
-                  final_outcome="FAILED")
-        raise HTTPException(503, "Manual close dispatch failed: " + type(exc).__name__) from None
-    if not isinstance(result, dict):
-        raise HTTPException(503, "Manual close returned an invalid response")
-    status = str(result.get("status") or "UNKNOWN").upper()
-    if status == "NOT_FOUND":
-        raise HTTPException(404, "Open position not found")
-    if status == "INVALID_POSITION":
-        raise HTTPException(422, "Position is missing required broker fields")
-    if status == "DUPLICATE_OR_ALREADY_RESERVED":
-        raise HTTPException(409, "An exit is already reserved for this position")
-    if status == "BACKPRESSURE":
-        raise HTTPException(429, "Order queue is full; retry shortly")
-    if status == "ERROR":
-        raise HTTPException(503, "Manual close dispatch failed")
-    if status == "BLOCKED":
-        failed = result.get("failed_gates") or []
-        failed = [str(gate) for gate in failed] if isinstance(failed, list) else []
-        _safe_record_event(db, day, "MANUAL_CLOSE_BLOCKED", {
-            "position_id": position_id, "symbol": target.get("symbol"),
-            "intent_id": result.get("intent_id"), "failed_gates": failed})
-        detail = ", ".join(failed) if failed else "readiness checks"
-        raise HTTPException(409, "Exit blocked by readiness gates: " + detail)
-    payload = {
-        "submitted": status in {"QUEUED", "ACKNOWLEDGED"},
-        "queued": status == "QUEUED",
-        "broker_acknowledged": status == "ACKNOWLEDGED",
-        "reconciled": False,
-        "terminal": False,
-        "position_id": position_id,
-        "symbol": target.get("symbol"),
-        "status": status,
-        "intent_id": result.get("intent_id"),
-        "broker_order_id": result.get("broker_order_id"),
-        "attempts": result.get("attempts"),
-        "requires_reconciliation": status == "SUBMISSION_UNKNOWN",
-        "message": ("Exit order acknowledged by Dhan; position remains open until broker "
-                    "reconciliation confirms the terminal fill."),
-    }
-    if status == "QUEUED":
-        payload["message"] = ("Exit order queued for Dhan submission; the position remains "
-                              "open until broker reconciliation confirms the terminal fill.")
-    if status == "REJECTED":
-        _safe_record_event(db, day, "MANUAL_CLOSE_REJECTED", {
-            "position_id": position_id, "symbol": target.get("symbol"),
-            "intent_id": result.get("intent_id"), "attempts": result.get("attempts")})
-        raise HTTPException(502, "Broker rejected the exit order; the position remains open")
-    if status == "SUBMISSION_UNKNOWN":
-        payload["message"] = ("Exit submission outcome is unknown; the position remains open "
-                              "until broker books reconcile it.")
-        _safe_record_event(db, day, "MANUAL_CLOSE_UNKNOWN", {
-            "position_id": position_id, "symbol": target.get("symbol"),
-            "intent_id": result.get("intent_id")})
-        return JSONResponse(status_code=202, content=payload)
-    _safe_record_event(db, day, "MANUAL_CLOSE_DISPATCHED", {
-        "position_id": position_id, "symbol": target.get("symbol"),
-        "intent_id": result.get("intent_id"), "status": status})
-    return payload
 
 
 @app.put("/api/live/control", dependencies=[Depends(require_login), Depends(require_origin)])
 def put_live_control(body: SwitchBody):
-    # The switch records operator intent; readiness gates are enforced on every
-    # entry submission by the execution runtime. Allow arming before the session
-    # list and market feed are ready so preparation can complete after locking.
-    _ledger().set_control(body.enabled)
-    outcome = "ENABLED" if body.enabled else "DISABLED"
-    log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
-              retry_count=0, final_outcome=outcome)
     if body.enabled:
+        if execution_runtime is None or dhan is None:
+            raise HTTPException(503, "Dhan execution runtime is not connected")
+        _ledger().set_control(True)
+        log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
+                  retry_count=0, final_outcome="ENABLED")
         return {"live_switch": True, "readiness": runtime_readiness()}
+    _ledger().set_control(False)
+    log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
+              retry_count=0, final_outcome="DISABLED")
     return {"live_switch": False}

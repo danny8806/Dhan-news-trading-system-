@@ -8,10 +8,12 @@ from zoneinfo import ZoneInfo
 IST = ZoneInfo("Asia/Kolkata")
 
 
-def extract_opening_range(payload: dict, session: date, now: datetime) -> dict:
+def extract_opening_range(payload: dict, session: date, now: datetime, minutes: int = 1) -> dict:
+    if minutes < 1 or minutes > 120:
+        raise ValueError("ORB timeframe must be a positive number of minutes")
     start = datetime.combine(session, time(9, 15), IST)
-    if now.astimezone(IST) < start + timedelta(minutes=1):
-        raise ValueError("The 09:15 one-minute candle is not complete")
+    if now.astimezone(IST) < start + timedelta(minutes=minutes):
+        raise ValueError("The selected opening candles are not complete")
     if not isinstance(payload, dict):
         raise ValueError("Dhan returned an incomplete intraday candle response")
     if str(payload.get("status", "")).lower() == "failure":
@@ -40,16 +42,30 @@ def extract_opening_range(payload: dict, session: date, now: datetime) -> dict:
                 ts = legacy_epoch + timedelta(seconds=float(raw))
         except (TypeError, ValueError, OverflowError):
             continue
-        if ts == start:
-            matches.append(index)
-    if len(matches) != 1:
-        raise ValueError("Exactly one completed 09:15 candle is required")
-    i=matches[0]
+        if start <= ts < start + timedelta(minutes=minutes):
+            matches.append((index, ts))
+    if len(matches) != minutes:
+        raise ValueError(f"Exactly {minutes} consecutive opening candles are required")
+    matches.sort(key=lambda pair: pair[1])
+    expected=[start+timedelta(minutes=offset) for offset in range(minutes)]
+    if [stamp for _,stamp in matches] != expected:
+        raise ValueError(f"Exactly {minutes} consecutive opening candles are required")
+    indices=[index for index,_ in matches]
     try:
-        o,h,l,c=(Decimal(str(data[k][i])) for k in ("open","high","low","close"))
+        rows=[tuple(Decimal(str(data[key][i])) for key in ("open","high","low","close"))
+              for i in indices]
     except (InvalidOperation, ValueError, TypeError):
         raise ValueError("Dhan opening candle OHLC is inconsistent") from None
+    for open_price, high, low, close in rows:
+        if (not all(x.is_finite() and x > 0 for x in (open_price,high,low,close))
+                or low > min(open_price,close) or high < max(open_price,close)
+                or low >= high):
+            raise ValueError("Dhan opening candle OHLC is inconsistent")
+    o=rows[0][0]
+    h=max(row[1] for row in rows)
+    l=min(row[2] for row in rows)
+    c=rows[-1][3]
     if not all(x.is_finite() and x > 0 for x in (o,h,l,c)) or l > min(o,c) or h < max(o,c) or l >= h:
         raise ValueError("Dhan opening candle OHLC is inconsistent")
-    return {"start":start.isoformat(),"end":(start+timedelta(minutes=1)).isoformat(),
-            "open":o,"high":h,"low":l,"close":c,"source":"DHAN_INTRADAY_1M"}
+    return {"start":start.isoformat(),"end":(start+timedelta(minutes=minutes)).isoformat(),
+            "open":o,"high":h,"low":l,"close":c,"minutes":minutes,"source":"DHAN_INTRADAY_1M"}
