@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -11,6 +12,26 @@ from sqlalchemy import create_engine, text
 IST = ZoneInfo("Asia/Kolkata")
 ACTIVE_ORDER_STATUSES = ("RESERVED", "SUBMITTING", "SUBMISSION_UNKNOWN",
                          "ACKNOWLEDGED", "PARTIAL", "EXIT_PARTIAL")
+
+
+
+def realized_pnl_for_exit(*, direction: str, average_fill, exit_price,
+                          quantity: int) -> Decimal | None:
+    """Return realized P&L only when the broker supplied valid fill prices."""
+    if direction not in {"LONG", "SHORT"}:
+        return None
+    if not isinstance(quantity, int) or isinstance(quantity, bool) or quantity <= 0:
+        return None
+    try:
+        entry = Decimal(str(average_fill))
+        exit_value = Decimal(str(exit_price))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if (not entry.is_finite() or not exit_value.is_finite()
+            or entry <= 0 or exit_value <= 0):
+        return None
+    delta = exit_value - entry if direction == "LONG" else entry - exit_value
+    return delta * quantity
 
 
 def existing_reset_outcome(marker_outcome: str, has_newer_selection: bool) -> str:
