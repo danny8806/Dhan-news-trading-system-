@@ -218,7 +218,7 @@ class DhanSessionCoordinator:
             orb_end_minute=9*60+15+orb_minutes
             orb_end=time(orb_end_minute//60,orb_end_minute%60)
             stop_at=max(time(9,30),entry_end,orb_end)
-            if now.date()!=day or now.time()>stop_at:
+            if now.date()!=day or now.time()>=stop_at:
                 return
             if now.time()>=time(9,16,1):
                 with self._guard:

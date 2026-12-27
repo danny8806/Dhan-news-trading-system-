@@ -537,7 +537,17 @@ class DhanExecutionRuntime:
                         continue
                     should_exit=False
                     reason=""
-                    active_stop=pos.stop_price
+                    # Keep the persisted initial stop in the ratchet even if a
+                    # prior state write stored only the active stop.  The
+                    # opposite ORB boundary joins the ratchet when the user
+                    # enables the trail/ORB combination.
+                    stop_candidates=[pos.stop_price,pos.initial_stop_price]
+                    if settings.trail_enabled and settings.trail_with_orb:
+                        stop_candidates.append(pos.opening_low if pos.direction=="LONG"
+                                               else pos.opening_high)
+                    valid_stops=[value for value in stop_candidates if value is not None]
+                    active_stop=(max(valid_stops) if pos.direction=="LONG" and valid_stops
+                                 else min(valid_stops) if valid_stops else None)
                     if settings.trail_enabled or settings.break_even_enabled:
                         extreme=pos.favorable_extreme or pos.average_fill
                         trail_ref=settings.trail_reference
@@ -586,7 +596,14 @@ class DhanExecutionRuntime:
                         (current<=active_stop if pos.direction=="LONG" else current>=active_stop))
                     target_hit=(pos.target_price is not None and
                         (current>=pos.target_price if pos.direction=="LONG" else current<=pos.target_price))
-                    if stop_hit and target_hit:
+                    # EOD is the hard session boundary and takes precedence over
+                    # market-price exits on a tick received at or after it.
+                    # Before EOD, stop/target collisions use the configured
+                    # same-candle assumption, then the optional timed exit.
+                    if now.time()>=time.fromisoformat(settings.eod_time):
+                        should_exit=True
+                        reason="EOD"
+                    elif stop_hit and target_hit:
                         should_exit=True
                         reason=("STOP_LOSS" if settings.same_candle_rule=="STOP_FIRST" else "TARGET")
                     elif stop_hit:
@@ -595,13 +612,10 @@ class DhanExecutionRuntime:
                     elif target_hit:
                         should_exit=True
                         reason="TARGET"
-                    if (not should_exit and settings.timed_exit and
-                            now.time()>=time.fromisoformat(settings.timed_exit)):
+                    elif (settings.timed_exit and
+                          now.time()>=time.fromisoformat(settings.timed_exit)):
                         should_exit=True
                         reason="TIMED_EXIT"
-                    if not should_exit and now.time()>=time.fromisoformat(settings.eod_time):
-                        should_exit=True
-                        reason="EOD"
                     if should_exit:
                         exit_candidates.append((pos,reason))
         except Exception as exc:
