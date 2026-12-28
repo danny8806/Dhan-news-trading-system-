@@ -2,6 +2,8 @@ from datetime import date, datetime, timedelta, timezone
 from dataclasses import replace
 from decimal import Decimal
 from threading import Event
+from collections import Counter
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,6 +15,7 @@ from dhan_desk_v2.opening_range import extract_closed_candles, extract_opening_r
 from dhan_desk_v2.risk import (exit_reason, initial_protective_stop,
                                update_from_completed_candle)
 from dhan_desk_v2.runtime import DhanExecutionRuntime
+from dhan_desk_v2.dhan_api import DhanApi
 
 IST = ZoneInfo("Asia/Kolkata")
 DAY = date(2026, 12, 18)
@@ -550,4 +553,100 @@ def test_legacy_position_with_1520_exit_is_managed_at_1517():
         now[0] += timedelta(seconds=1)
         assert runtime.on_timer()[0]["reason"] == "EOD"
     finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize("count", [10, 25])
+def test_every_minute_trailing_shares_five_request_budget_with_opening_and_ltp(count, monkeypatch):
+    class RequestClock:
+        value = 10.0
+        def monotonic(self):
+            return self.value
+        def sleep(self, seconds):
+            self.value += max(0, seconds)
+    timer = RequestClock()
+    monkeypatch.setattr("dhan_desk_v2.dhan_api.time", timer)
+    starts = []
+    candles = payload(8)
+    class FakeTransport:
+        def request(self, method, url, **kwargs):
+            starts.append((timer.monotonic(), url, kwargs.get("json") or {}))
+            body = candles if url.endswith("/charts/intraday") else {"data":{"NSE_EQ":{}}}
+            return SimpleNamespace(status_code=200, json=lambda:body, raise_for_status=lambda:None)
+    api = DhanApi("fixture", "fixture", "JBSWY3DPEHPK3PXP", FakeTransport())
+    api._token = "dry-token"
+    now = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    settings = DeskSettings(orb_minutes=2, trailing_candle_minutes=1, trailing_stop_enabled=True)
+    store, broker = Store(), Broker()
+    runtime = DhanExecutionRuntime(broker=broker, store=store, readiness=lambda:{},
+        settings=lambda:settings, clock=lambda:now[0], candle_fetcher=api.intraday_candles)
+    mapping = {f"S{i}":{"security_id":str(100+i)} for i in range(count)}
+    runtime.load_session(DAY, [], mapping)
+    try:
+        for symbol, row in mapping.items():
+            runtime.confirm_fill(intent_id=f"entry-{symbol}", position_id=f"pos-{symbol}",
+                session_date=DAY, symbol=symbol, security_id=row["security_id"],
+                direction="LONG", quantity=1, average_fill=Decimal("100"),
+                opening_high=Decimal("102"), opening_low=Decimal("98"))
+        api.opening_candle("999",DAY.isoformat())
+        api.ltp(["999"])
+        for minute in (21,22):
+            now[0] = now[0].replace(minute=minute, second=2)
+            assert runtime.on_timer() == []
+            now[0] += timedelta(seconds=1)
+            for _ in range((count+4)//5):
+                assert all(row["status"]=="UPDATED" for row in runtime.on_timer())
+            assert runtime.on_timer() == []
+            assert all(p.last_processed_candle == now[0].replace(
+                minute=minute-1, second=0).isoformat() for p in store.positions)
+        assert Counter(row[2]["securityId"] for row in starts if "securityId" in row[2]) == {
+            **{str(100+i):2 for i in range(count)}, "999":1}
+        assert len(starts) == 2*count+2
+        assert all(b[0]-a[0] >= .199999 for a,b in zip(starts,starts[1:]))
+        assert all(starts[i+5][0]-starts[i][0] >= .99999 for i in range(len(starts)-5))
+        assert broker.calls == []
+        print(f"{count} stocks: two closed minutes processed once each; {len(starts)} shared data requests, spacing >=0.2s")
+    finally:
+        runtime.stop()
+
+
+def test_slow_symbol_does_not_delay_other_trailing_updates_in_batch():
+    started, release, healthy_saved = Event(), Event(), Event()
+    now = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    class TrackingStore(Store):
+        def update_position_state(self, *args):
+            super().update_position_state(*args)
+            if args[0] == "pos-healthy":
+                healthy_saved.set()
+    def fetch(sid, *args, **kwargs):
+        if sid=="101":
+            started.set()
+            release.wait(timeout=5)
+            raise TimeoutError("one candle unavailable")
+        return payload(8)
+    store = TrackingStore()
+    runtime = DhanExecutionRuntime(broker=Broker(), store=store, readiness=lambda:{},
+        settings=lambda:DeskSettings(trailing_stop_enabled=True), clock=lambda:now[0],
+        candle_fetcher=fetch, async_orders=True)
+    mapping={"SLOW":{"security_id":"101"}, **{
+        f"OK{i}":{"security_id":str(102+i)} for i in range(5)}}
+    runtime.load_session(DAY,[],mapping)
+    try:
+        for sym,sid,name in [("SLOW","101","slow"), *[
+                (f"OK{i}",str(102+i),"healthy" if i==4 else f"healthy{i}") for i in range(5)]]:
+            runtime.confirm_fill(intent_id=f"entry-{name}",position_id=f"pos-{name}",
+                session_date=DAY,symbol=sym,security_id=sid,direction="LONG",quantity=1,
+                average_fill=Decimal("100"),opening_high=Decimal("102"),opening_low=Decimal("98"))
+        now[0] = now[0].replace(minute=21,second=3)
+        runtime.on_timer()
+        assert started.wait(timeout=2)
+        assert healthy_saved.wait(timeout=2)
+        assert runtime._positions["SLOW"].last_processed_candle is None
+        assert runtime._positions["OK4"].last_processed_candle is not None
+        release.set()
+        outcome=runtime._candle_future.result(timeout=2)
+        assert {row["symbol"]:row["status"] for row in outcome} == {
+            "SLOW":"RETRY", **{f"OK{i}":"UPDATED" for i in range(5)}}
+    finally:
+        release.set()
         runtime.stop()

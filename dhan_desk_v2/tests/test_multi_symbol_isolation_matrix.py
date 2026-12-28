@@ -120,6 +120,15 @@ def structured_records(caplog) -> list[dict]:
 def assert_log_contract(caplog, *, stage: str, final_outcome: str | None = None,
                         symbol: str | None = None, error: str | None = None,
                         min_retry: int = 0) -> list[dict]:
+    # Ledger terminal status is written before the worker emits its final log.
+    # Wait for that independent event before inspecting the log contract.
+    wait_until(lambda: any(
+        row.get("stage") == stage
+        and (symbol is None or row.get("symbol") == symbol)
+        and (final_outcome is None or row.get("final_outcome") == final_outcome)
+        and (error is None or row.get("error") == error)
+        for row in structured_records(caplog)),
+        timeout=4.0, message=f"log event {stage}/{final_outcome}/{symbol}")
     rows = [row for row in structured_records(caplog) if row.get("stage") == stage]
     assert rows, f"no structured log for stage={stage}: "
     if symbol is not None:

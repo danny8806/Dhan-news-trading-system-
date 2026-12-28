@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 from time import monotonic
-from concurrent.futures import CancelledError, ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, time, timezone, timedelta
 from decimal import Decimal, InvalidOperation
@@ -101,6 +101,8 @@ class DhanExecutionRuntime:
         self.settings_provider=settings
         self.clock=clock
         self.candle_fetcher=candle_fetcher
+        self._trail_fetch_pool = (ThreadPoolExecutor(max_workers=5,
+            thread_name_prefix="dhan-v2-trail-fetch") if callable(candle_fetcher) else None)
         self._guard=threading.RLock()
         self._previous:dict[str,Decimal]={}
         self._last_tick_meta:dict[str,tuple[int,datetime]]={}
@@ -592,16 +594,21 @@ class DhanExecutionRuntime:
                     continue
                 selected.append((position, config, expected, failures))
                 self._candle_fetch_cursor = (cursor + offset + 1) % len(active)
-                if len(selected) == 5:
-                    break
         results = []
+        requests = {}
         for position, config, expected, failures in selected:
             if self._closed.is_set():
                 break
+            future = self._trail_fetch_pool.submit(self.candle_fetcher,
+                position.security_id, position.session_date.isoformat(), interval=1)
+            requests[future] = (position, config, expected, failures)
+        for future in as_completed(requests):
+            position, config, expected, failures = requests[future]
             interval = config.trailing_candle_minutes or config.orb_minutes
             try:
-                payload = self.candle_fetcher(position.security_id,
-                    position.session_date.isoformat(), interval=1)
+                payload = future.result()
+                if self._closed.is_set():
+                    break
                 candles = extract_closed_candles(payload, position.session_date,
                     now, interval, grace_seconds=3)
                 step = timedelta(minutes=interval)
@@ -970,5 +977,7 @@ class DhanExecutionRuntime:
             self._closed.set()
         if self._candle_pool is not None:
             self._candle_pool.shutdown(wait=True, cancel_futures=True)
+        if self._trail_fetch_pool is not None:
+            self._trail_fetch_pool.shutdown(wait=True, cancel_futures=True)
         if self._order_pool is not None:
             self._order_pool.shutdown(wait=True, cancel_futures=False)
