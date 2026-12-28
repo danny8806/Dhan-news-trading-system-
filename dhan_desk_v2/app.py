@@ -987,6 +987,13 @@ def state():
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
             "positions": position_rows,
             "readiness": readiness,
+            "entry_ready": bool(execution_runtime and readiness.get("dhan_authenticated") and
+                                readiness.get("mapping_fresh") and
+                                readiness.get("opening_candle_complete") and
+                                readiness.get("market_feed_fresh") and
+                                readiness.get("market_window") and readiness.get("live_switch")),
+            "exit_ready": bool(readiness.get("dhan_authenticated") and
+                               readiness.get("ledger_healthy")),
             "ready": bool(execution_runtime and readiness.get("dhan_authenticated") and
                           readiness.get("mapping_fresh"))}
 
