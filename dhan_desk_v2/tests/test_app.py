@@ -214,7 +214,7 @@ def test_scheduled_reset_targets_next_regular_session_at_19_and_current_at_07(mo
 
 
 
-def test_settings_can_change_while_live_switch_is_armed(monkeypatch,tmp_path):
+def test_settings_are_locked_while_live_switch_is_armed(monkeypatch,tmp_path):
     fake=setup_service(monkeypatch,tmp_path)
     with TestClient(service.app) as client:
         signed=client.post("/api/auth/login",
@@ -232,6 +232,6 @@ def test_settings_can_change_while_live_switch_is_armed(monkeypatch,tmp_path):
                                  "trigger_mode":"SIGNAL_DIRECTION",
                                  "stop_mode":"OFF","stop_percent":"1",
                                  "eod_time":"15:00"})
-        assert updated.status_code==200
-        assert updated.json()["settings"]["quantity"]==3
+        assert updated.status_code==409
+        assert fake.settings()["quantity"]==2
         assert fake.read_control() is True
