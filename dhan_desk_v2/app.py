@@ -27,6 +27,7 @@ from dhan_desk_v2.ledger import PostgresLedger
 from dhan_desk_v2.observability import log_event
 from dhan_desk_v2.session_coordinator import DhanSessionCoordinator, QUOTE_CUTOFF, QUOTE_WINDOW
 from dhan_desk_v2.runtime import DhanExecutionRuntime, REQUIRED_ENTRY_GATES
+from dhan_desk_v2.eod_recovery import EodExitRecovery
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.order_update import OrderUpdateSupervisor
 from dhan_desk_v2.nse_calendar import is_regular_session, previous_regular_session
@@ -44,6 +45,7 @@ dhan: DhanApi | None = None
 instrument_master=DhanInstrumentMaster()
 session_coordinator:DhanSessionCoordinator|None=None
 execution_runtime:DhanExecutionRuntime|None=None
+eod_exit_recovery:EodExitRecovery|None=None
 order_update_supervisor:OrderUpdateSupervisor|None=None
 order_update_state = "NOT_CONFIGURED"
 auth_state = {"state": "NOT_CONFIGURED", "last_success": None, "error": None}
@@ -217,13 +219,16 @@ def _next_login_time(now: datetime) -> datetime:
 
 
 def ensure_runtime_components() -> bool:
-    global execution_runtime, session_coordinator, order_update_supervisor
+    global execution_runtime, session_coordinator, order_update_supervisor, eod_exit_recovery
     if dhan is None or ledger is None:
         return False
     if execution_runtime is None:
         execution_runtime = DhanExecutionRuntime(broker=dhan, store=ledger,
             readiness=runtime_readiness, settings=runtime_settings, async_orders=True,
             candle_fetcher=dhan.intraday_candles)
+    if eod_exit_recovery is None:
+        eod_exit_recovery = EodExitRecovery(broker=dhan, ledger=ledger, runtime=execution_runtime)
+        eod_exit_recovery.start()
     if session_coordinator is None:
         session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
             on_tick_callback=_runtime_tick,
@@ -707,6 +712,12 @@ def reconcile_broker_books() -> None:
                         or (correlation and str(_book_value(row, "correlationId", "CorrelationId", "correlation_id", default="")) == correlation)),None)
             status=str(_book_value(order or {}, "orderStatus", "OrderStatus", "status", "Status", default="").upper())
             if intent.get("intent_type")=="EXIT":
+                if (eod_exit_recovery is not None and eod_exit_recovery.ledger is ledger
+                        and _intent_reason(intent) == "EOD"
+                        and (broker_order or _intent_payload(intent).get("eod_recovery"))):
+                    # EOD recovery owns cancellation, partial accounting and
+                    # replacement for this order. Other symbols reconcile here.
+                    continue
                 position_id=intent.get("position_id")
                 broker_position=position_by_security.get(str(intent.get("security_id")))
                 remaining = 0
@@ -949,6 +960,8 @@ def runtime_worker() -> None:
 
 def startup() -> None:
     global ledger, dhan, auth_thread, runtime_thread, maintenance_thread, session_coordinator, execution_runtime, order_update_supervisor, order_update_state, last_broker_books_monotonic, last_broker_books_error, last_normal_reconcile_poll
+    global eod_exit_recovery
+    eod_exit_recovery = None
     session_coordinator = None
     execution_runtime = None
     order_update_supervisor = None
@@ -995,6 +1008,8 @@ def shutdown() -> None:
         runtime_thread.join(timeout=2)
     if maintenance_thread:
         maintenance_thread.join(timeout=2)
+    if eod_exit_recovery:
+        eod_exit_recovery.stop()
     if execution_runtime:
         execution_runtime.stop()
     if session_coordinator:
@@ -1431,6 +1446,8 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
 def health():
     return {"status": "up", "service": "dhan-desk-v2",
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
+            "eod_exit_recovery": (eod_exit_recovery.snapshot() if eod_exit_recovery
+                                  else {"state":"NOT_CONFIGURED"}),
             "order_update": {"state": order_update_state,
                              "connect_trigger": "AUTHENTICATED",
                              "reconciliation": "ON_CONNECT_AND_TRADED"},

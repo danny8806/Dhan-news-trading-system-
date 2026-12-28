@@ -8,28 +8,517 @@ from __future__ import annotations
 
 import os
 import threading
+import copy
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import make_url
+from sqlalchemy import text
 
 import dhan_desk_v2.app as service
 from dhan_desk_v2.domain import DeskSettings
+from dhan_desk_v2.dhan_api import DhanApi
 from dhan_desk_v2.instrument_map import Instrument
 from dhan_desk_v2.ledger import PostgresLedger
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.runtime import DhanExecutionRuntime, Position
+from dhan_desk_v2.eod_recovery import EodExitRecovery
 
 IST = ZoneInfo("Asia/Kolkata")
 DAY1 = date(2026, 12, 18)   # Friday
 DAY2 = date(2026, 12, 21)   # Monday
 ORIGIN = "https://desk.example"
+
+
+class EodBroker:
+    authenticated = True
+    def __init__(self, side="LONG", count=1):
+        self.side = side
+        self.posts = []
+        self.cancels = []
+        self.orders = []
+        self.trades = []
+        self.positions = [{"securityId":str(101+i), "netQty":5 if side=="LONG" else -5,
+                           "productType":"INTRADAY"} for i in range(count)]
+        self.cancel_behavior = "cancel"
+        self._guard = threading.RLock()
+
+    def market_order(self, **payload):
+        with self._guard:
+            oid = str(len(self.posts)+1)
+            self.posts.append(payload)
+            self.orders.append({"orderId":oid, "correlationId":payload["correlation_id"],
+                "securityId":payload["security_id"], "orderStatus":"PENDING",
+                "productType":"INTRADAY","orderType":"MARKET","quantity":payload["quantity"]})
+            return {"orderId":oid}
+
+    def account_books(self):
+        with self._guard:
+            return copy.deepcopy({"orders":self.orders,"positions":self.positions,"trades":self.trades})
+
+    def cancel_order(self, oid):
+        with self._guard:
+            self.cancels.append(oid)
+            order = next(o for o in self.orders if o["orderId"]==oid)
+            if self.cancel_behavior == "late_fill":
+                self.fill(oid, int(order["quantity"]), 103)
+            elif self.cancel_behavior == "cancel":
+                order["orderStatus"]="CANCELLED"
+            elif self.cancel_behavior == "timeout":
+                raise TimeoutError("cancellation result unknown")
+            return {"orderId":oid,"orderStatus":"CANCELLED"}
+
+    def fill(self, oid, qty, price):
+        with self._guard:
+            order = next(o for o in self.orders if o["orderId"]==oid)
+            pos = next(p for p in self.positions if p["securityId"]==order["securityId"])
+            pos["netQty"] += -qty if self.side=="LONG" else qty
+            self.trades.append({"orderId":oid,"tradedQuantity":qty,"tradedPrice":price})
+            order["orderStatus"] = "TRADED" if pos["netQty"]==0 else "PART_TRADED"
+
+
+def eod_fixture(db, side="LONG", count=1, send=True):
+    now = [datetime(2026,12,18,15,0,tzinfo=IST)]
+    broker = EodBroker(side, count)
+    runtime = DhanExecutionRuntime(broker=broker,store=db,readiness=_ready,
+        settings=lambda:DeskSettings(eod_time="15:00"),clock=lambda:now[0])
+    runtime.load_session(DAY1, [], {})
+    for i in range(count):
+        runtime.confirm_fill(intent_id=f"entry-{i}",position_id=f"pos-{i}",session_date=DAY1,
+            symbol=f"S{i}",security_id=str(101+i),direction=side,quantity=5,
+            average_fill=Decimal("100"),opening_high=Decimal("102"),opening_low=Decimal("98"))
+    if send:
+        runtime.on_timer()
+    recovery=EodExitRecovery(broker=broker,ledger=db,runtime=runtime,clock=lambda:now[0])
+    return now,broker,runtime,recovery
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+@pytest.mark.parametrize("partial",[0,2])
+def test_eod_two_second_cancel_replace_and_fill_lifecycle(pg_ledger,side,partial):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger,side)
+    try:
+        original=pg_ledger.eod_exit_candidates()[0]
+        now[0]+=timedelta(seconds=1, milliseconds=999)
+        recovery.check(original)
+        assert broker.cancels == [] and len(broker.posts)==1
+        if partial:
+            broker.fill("1",partial,102)
+        now[0]+=timedelta(milliseconds=1)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.cancels==["1"] and len(broker.posts)==2
+        assert broker.posts[1]["quantity"]==5-partial
+        assert broker.posts[1]["direction"]==("SHORT" if side=="LONG" else "LONG")
+        assert broker.posts[1]["correlation_id"] != broker.posts[0]["correlation_id"]
+        assert pg_ledger.open_positions(None)[0].quantity==5-partial
+        assert pg_ledger.recent_trades(DAY1)==[]
+        # Delayed cancellation for the old attempt cannot fail the new order.
+        pg_ledger.record_order_update(DAY1,{"Data":{"orderId":"1","status":"CANCELLED",
+            "correlationId":broker.posts[0]["correlation_id"]}})
+        assert pg_ledger.eod_exit_candidates()[0]["broker_order_id"]=="2"
+        broker.fill("2",5-partial,103)
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert pg_ledger.open_positions(None)==[]
+        assert pg_ledger.eod_exit_candidates()==[]
+        trade,=pg_ledger.recent_trades(DAY1)
+        sign=1 if side=="LONG" else -1
+        assert trade["realized_pnl"]==sign*(partial*2+(5-partial)*3)
+        runtime.on_timer()
+        assert len(broker.posts)==2
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+@pytest.mark.parametrize("behavior",["pending","timeout","late_fill"])
+def test_eod_cancellation_uncertainty_and_fill_race(pg_ledger,behavior):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    broker.cancel_behavior=behavior
+    try:
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.cancels==["1"]
+        assert len(broker.posts)==1
+        if behavior=="late_fill":
+            assert pg_ledger.open_positions(None)==[]
+        else:
+            assert len(pg_ledger.open_positions(None))==1
+            # A restarted recovery worker reads the old request from the DB.
+            recovery.stop()
+            recovery=EodExitRecovery(broker=broker,ledger=pg_ledger,runtime=runtime,clock=lambda:now[0])
+            recovery.check(pg_ledger.eod_exit_candidates()[0])
+            assert broker.cancels==["1"] and len(broker.posts)==1
+            broker.orders[0]["orderStatus"]="CANCELLED"
+            now[0]+=timedelta(seconds=2)
+            recovery.check(pg_ledger.eod_exit_candidates()[0])
+            assert len(broker.posts)==2
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+@pytest.mark.parametrize("count",[6,10,25,30])
+def test_eod_concurrent_recovery_repeated_timers_do_not_duplicate_orders(pg_ledger,count):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger,count=count)
+    try:
+        now[0]+=timedelta(seconds=2)
+        records=pg_ledger.eod_exit_candidates()
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            list(pool.map(recovery.check,records+records))
+        assert len(broker.cancels)==count
+        assert len(broker.posts)==2*count
+        assert sorted(o["quantity"] for o in broker.posts)==[5]*(2*count)
+        assert len({o["correlation_id"] for o in broker.posts})==2*count
+        runtime.on_timer()
+        assert len(broker.posts)==2*count
+        assert all(p.quantity==5 for p in pg_ledger.open_positions(None))
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+@pytest.mark.parametrize("problem",["missing_trades","wrong_direction","missing_order","unknown_status"])
+def test_eod_inconsistent_books_never_replace_or_delete_position(pg_ledger,problem):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    try:
+        now[0]+=timedelta(seconds=2)
+        if problem=="missing_trades":
+            broker.fill("1",2,102)
+            broker.trades=[]
+        elif problem=="wrong_direction":
+            broker.positions[0]["netQty"]=-5
+        elif problem=="missing_order":
+            broker.orders=[]
+        else:
+            broker.orders[0]["orderStatus"]="UNKNOWN"
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert len(broker.posts)==1
+        assert pg_ledger.open_positions(None)[0].quantity==5
+        assert pg_ledger.recent_trades(DAY1)==[]
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_unknown_submission_is_found_by_correlation_before_cancel(pg_ledger):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    try:
+        original=pg_ledger.eod_exit_candidates()[0]
+        with pg_ledger.engine.begin() as conn:
+            conn.execute(text("UPDATE dhan_desk_v2.order_intents SET broker_order_id=NULL, "
+                              "status='SUBMISSION_UNKNOWN' WHERE intent_id=:id"),
+                         {"id":original["intent_id"]})
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.cancels==["1"] and len(broker.posts)==2
+        assert broker.posts[1]["quantity"]==5
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_cancel_retry_is_bounded_and_healthy_symbol_continues(pg_ledger):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger,count=2)
+    broker.cancel_behavior="pending"
+    try:
+        for _ in range(4):
+            now[0]+=timedelta(seconds=2)
+            for row in pg_ledger.eod_exit_candidates():
+                recovery.check(row)
+        assert Counter(broker.cancels)=={"1":3,"2":3}
+        assert len(broker.posts)==2
+        assert all(row["detail"]["manual_action_required"] for row in pg_ledger.eod_exit_candidates())
+        broker.orders[1]["orderStatus"]="CANCELLED"
+        recovery.check(pg_ledger.eod_exit_candidates()[1])
+        assert len(broker.posts)==3
+        assert broker.posts[-1]["security_id"]=="102"
+        assert pg_ledger.eod_exit_candidates()[1]["detail"]["manual_action_required"] is False
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_slow_original_post_cannot_be_cancelled_while_still_submitting(pg_ledger):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger,send=False)
+    entered,release=threading.Event(),threading.Event()
+    submit=broker.market_order
+    def delayed_post(**payload):
+        result=submit(**payload)
+        entered.set()
+        assert release.wait(5)
+        return result
+    broker.market_order=delayed_post
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(runtime.on_timer)
+            assert entered.wait(5)
+            now[0]+=timedelta(seconds=3)
+            recovery.check(pg_ledger.eod_exit_candidates()[0])
+            assert broker.cancels==[] and len(broker.posts)==1
+            release.set()
+            future.result(timeout=5)
+        broker.market_order=submit
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.cancels==["1"] and len(broker.posts)==2
+        assert pg_ledger.eod_exit_candidates()[0]["broker_order_id"]=="2"
+    finally:
+        release.set()
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_restart_after_partial_accounting_before_replacement(pg_ledger,monkeypatch):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    prepare=pg_ledger.prepare_eod_replacement
+    try:
+        broker.fill("1",2,102)
+        now[0]+=timedelta(seconds=2)
+        monkeypatch.setattr(pg_ledger,"prepare_eod_replacement",
+            lambda *args: (_ for _ in ()).throw(RuntimeError("database interrupted")))
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.cancels==["1"] and len(broker.posts)==1
+        assert pg_ledger.open_positions(None)[0].quantity==3
+        recovery.stop()
+        monkeypatch.setattr(pg_ledger,"prepare_eod_replacement",prepare)
+        recovery=EodExitRecovery(broker=broker,ledger=pg_ledger,runtime=runtime,clock=lambda:now[0])
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.posts[-1]["quantity"]==3
+        broker.fill("2",3,103)
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert pg_ledger.open_positions(None)==[]
+        assert pg_ledger.recent_trades(DAY1)[0]["realized_pnl"]==13
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_database_failure_before_cancel_never_writes_to_broker(pg_ledger,monkeypatch):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    try:
+        now[0]+=timedelta(seconds=2)
+        monkeypatch.setattr(pg_ledger,"claim_eod_recovery",
+            lambda *args: (_ for _ in ()).throw(RuntimeError("database unavailable")))
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.cancels==[] and len(broker.posts)==1
+        assert pg_ledger.open_positions(None)[0].quantity==5
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_restart_after_durable_replacement_before_submit(pg_ledger,monkeypatch):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    submit=runtime._submit
+    try:
+        now[0]+=timedelta(seconds=2)
+        monkeypatch.setattr(runtime,"_submit",
+            lambda **kwargs: (_ for _ in ()).throw(RuntimeError("process interrupted")))
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        record=pg_ledger.eod_exit_candidates()[0]
+        assert record["broker_order_id"] is None and record["detail"]["known_unsent"] is True
+        correlation=record["correlation_id"]
+        monkeypatch.setattr(runtime,"_submit",submit)
+        recovery.stop()
+        recovery=EodExitRecovery(broker=broker,ledger=pg_ledger,runtime=runtime,clock=lambda:now[0])
+        now[0]+=timedelta(seconds=2)
+        recovery.check(record)
+        assert len(broker.posts)==2 and broker.posts[-1]["correlation_id"]==correlation
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert len(broker.posts)==2 and broker.cancels==["1"]
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_full_settlement_and_terminal_intent_are_atomic(pg_ledger,monkeypatch):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    update=pg_ledger.update_intent
+    def interrupted_terminal_update(intent_id,status,detail):
+        if status=="FILLED":
+            raise RuntimeError("process interrupted after settlement")
+        return update(intent_id,status,detail)
+    try:
+        broker.fill("1",5,103)
+        now[0]+=timedelta(seconds=2)
+        monkeypatch.setattr(pg_ledger,"update_intent",interrupted_terminal_update)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert pg_ledger.open_positions(None)==[]
+        assert pg_ledger.eod_exit_candidates()==[]
+        assert pg_ledger.pending_intents(None)==[]
+        assert pg_ledger.position_exit_intent("pos-0")["status"]=="FILLED"
+        assert pg_ledger.recent_trades(DAY1)[0]["realized_pnl"]==15
+        assert broker.cancels==[] and len(broker.posts)==1
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+@pytest.mark.parametrize("accepted",[True,False])
+def test_eod_unknown_replacement_submission_reconciles_before_any_new_post(pg_ledger,accepted):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    submit=broker.market_order
+    def uncertain_post(**payload):
+        if accepted:
+            submit(**payload)
+        raise TimeoutError("acceptance uncertain")
+    try:
+        now[0]+=timedelta(seconds=2)
+        broker.market_order=uncertain_post
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        row=pg_ledger.eod_exit_candidates()[0]
+        assert row["status"]=="SUBMISSION_UNKNOWN" and row["broker_order_id"] is None
+        before=len(broker.posts)
+        recovery.check(row)
+        assert len(broker.posts)==before
+        now[0]+=timedelta(seconds=2)
+        broker.market_order=submit
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        if accepted:
+            assert broker.cancels==["1","2"] and len(broker.posts)==3
+        else:
+            assert broker.cancels==["1"] and len(broker.posts)==1
+            runtime.on_timer()
+            assert len(broker.posts)==1
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_replacement_waits_for_auth_then_sends_only_once(pg_ledger):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    try:
+        now[0]+=timedelta(seconds=2)
+        runtime.readiness=lambda:_ready(dhan_authenticated=False,live_switch=False)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert broker.cancels==["1"] and len(broker.posts)==1
+        assert pg_ledger.eod_exit_candidates()[0]["detail"]["known_unsent"] is True
+        runtime.readiness=lambda:_ready(live_switch=False)
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert len(broker.posts)==2
+        assert pg_ledger.eod_exit_candidates()[0]["detail"]["known_unsent"] is False
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert len(broker.posts)==2
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_background_worker_isolates_bad_symbol_from_healthy_exit(pg_ledger,monkeypatch):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger,count=2)
+    old_read=recovery._read
+    observed=threading.Event()
+    def isolated_read(intent):
+        if intent["symbol"]=="S0":
+            raise ValueError("one malformed symbol")
+        value=old_read(intent)
+        observed.set()
+        return value
+    monkeypatch.setattr(recovery,"_read",isolated_read)
+    try:
+        now[0]+=timedelta(seconds=2)
+        recovery.start()
+        recovery.start()  # Idempotent supervisor creation.
+        assert recovery.snapshot()["state"]=="RUNNING"
+        assert observed.wait(5)
+        recovery.stop()   # Drains outstanding worker tasks.
+        assert recovery.snapshot()["state"]=="STOPPED"
+        assert recovery.snapshot()["active_recoveries"]==0
+        assert len(broker.posts)==3 and broker.cancels==["2"]
+        assert len(pg_ledger.open_positions(None))==2
+        assert broker.posts[-1]["security_id"]=="102"
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+def test_eod_reconcile_worker_defers_to_recovery_owner(pg_ledger,monkeypatch):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger)
+    try:
+        monkeypatch.setattr(service,"current_day",lambda:DAY1)
+        monkeypatch.setattr(service,"ledger",pg_ledger)
+        monkeypatch.setattr(service,"dhan",broker)
+        monkeypatch.setattr(service,"execution_runtime",runtime)
+        monkeypatch.setattr(service,"eod_exit_recovery",recovery)
+        broker.orders[0]["orderStatus"]="CANCELLED"
+        service.reconcile_broker_books()
+        runtime.on_timer()
+        assert len(broker.posts)==1
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert len(broker.posts)==2
+        broker.fill("2",5,103)
+        service.reconcile_broker_books()
+        assert pg_ledger.open_positions(None)[0].quantity==5
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert pg_ledger.open_positions(None)==[]
+        assert pg_ledger.recent_trades(DAY1)[0]["realized_pnl"]==15
+    finally:
+        recovery.stop()
+        runtime.stop()
+
+
+@pytest.mark.parametrize("side",["LONG","SHORT"])
+def test_eod_entire_dhan_transport_payload_cancel_replace_and_accounting(pg_ledger,side):
+    now,broker,runtime,recovery=eod_fixture(pg_ledger,side,send=False)
+    calls=[]
+    class Response:
+        status_code=200
+        def __init__(self,body): self.body=body
+        def json(self): return self.body
+        def raise_for_status(self): pass
+    class Transport:
+        def request(self,method,url,**kwargs):
+            path=urlsplit(url).path
+            body=kwargs.get("json")
+            calls.append((method,path,body))
+            if method=="GET":
+                return Response(broker.account_books()[path.split("/")[-1]])
+            if method=="DELETE":
+                return Response(broker.cancel_order(path.split("/")[-1]))
+            assert method=="POST" and path=="/v2/orders"
+            assert body["orderType"]=="MARKET" and body["productType"]=="INTRADAY"
+            assert body["price"]==body["triggerPrice"]==0 and body["afterMarketOrder"] is False
+            assert body["exchangeSegment"]=="NSE_EQ" and body["validity"]=="DAY"
+            return Response(broker.market_order(security_id=body["securityId"],
+                direction="LONG" if body["transactionType"]=="BUY" else "SHORT",
+                quantity=body["quantity"],correlation_id=body["correlationId"]))
+    api=DhanApi("1234567890","test-pin","test-totp",session=Transport())
+    api._token="dry-token"
+    api._expires_at=datetime.now(IST)+timedelta(hours=1)
+    runtime.broker=recovery.broker=api
+    try:
+        runtime.on_timer()
+        assert len(broker.posts)==1
+        broker.fill("1",2,102)
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        writes=[c for c in calls if c[0] in {"POST","DELETE","PUT"}]
+        assert [row[:2] for row in writes]==[
+            ("POST","/v2/orders"),("DELETE","/v2/orders/1"),("POST","/v2/orders")]
+        assert [writes[i][2]["quantity"] for i in (0,2)]==[5,3]
+        assert writes[0][2]["transactionType"]==writes[2][2]["transactionType"]==(
+            "SELL" if side=="LONG" else "BUY")
+        assert writes[0][2]["correlationId"]!=writes[2][2]["correlationId"]
+        broker.fill("2",3,103)
+        now[0]+=timedelta(seconds=2)
+        recovery.check(pg_ledger.eod_exit_candidates()[0])
+        assert pg_ledger.pending_intents(None)==[] and pg_ledger.open_positions(None)==[]
+        assert pg_ledger.recent_trades(DAY1)[0]["realized_pnl"]==(13 if side=="LONG" else -13)
+    finally:
+        recovery.stop()
+        runtime.stop()
 
 
 def _admin_url() -> str:

@@ -171,6 +171,33 @@ def test_token_without_expiry_offset_uses_ist():
     assert timedelta(hours=2, minutes=59) < remaining <= timedelta(hours=3)
 
 
+def test_eod_cancel_is_a_single_delete_and_never_a_stop_order():
+    session=FakeSession()
+    client=DhanApi("1234567890","1234","JBSWY3DPEHPK3PXP",session)
+    client._token="dry-token"
+    client.cancel_order("12345")
+    assert len(session.calls)==1
+    assert session.calls[0][:2]==("DELETE","https://api.dhan.co/v2/orders/12345")
+    assert session.calls[0][2]["json"] is None
+    with pytest.raises(ValueError):
+        client.cancel_order("../orders")
+    assert len(session.calls)==1
+
+
+def test_eod_cancel_transport_timeout_has_no_automatic_write_retry():
+    import requests
+    class TimeoutSession(FakeSession):
+        def request(self,method,url,**kwargs):
+            self.calls.append((method,url,kwargs))
+            raise requests.Timeout("uncertain cancellation")
+    session=TimeoutSession()
+    client=DhanApi("1234567890","1234","JBSWY3DPEHPK3PXP",session)
+    client._token="dry-token"
+    with pytest.raises(requests.Timeout):
+        client.cancel_order("12345")
+    assert len(session.calls)==1
+
+
 def test_shared_request_scheduler_spaces_concurrent_reads():
     starts = []
     lock = threading.Lock()

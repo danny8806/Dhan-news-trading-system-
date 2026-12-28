@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -11,7 +13,7 @@ from sqlalchemy import create_engine, text
 
 IST = ZoneInfo("Asia/Kolkata")
 ACTIVE_ORDER_STATUSES = ("RESERVED", "SUBMITTING", "SUBMISSION_UNKNOWN",
-                         "ACKNOWLEDGED", "PARTIAL", "EXIT_PARTIAL")
+                         "ACKNOWLEDGED", "PARTIAL", "EXIT_PARTIAL", "EXIT_RECOVERY")
 
 
 def _decimal_or_none(value: Any) -> Decimal | None:
@@ -340,7 +342,10 @@ class PostgresLedger:
                 "       AND dhan_desk_v2.order_intents.status='BLOCKED_BEFORE_SEND') "
                 "   OR (dhan_desk_v2.order_intents.intent_type='EXIT' "
                 "       AND dhan_desk_v2.order_intents.status IN "
-                "           ('BLOCKED_BEFORE_SEND','REJECTED','EXIT_FAILED'))"),
+                "           ('BLOCKED_BEFORE_SEND','REJECTED','EXIT_FAILED') "
+                "       AND NOT (COALESCE(dhan_desk_v2.order_intents.payload->>'reason','')='EOD' "
+                "           AND (dhan_desk_v2.order_intents.broker_order_id IS NOT NULL "
+                "                OR dhan_desk_v2.order_intents.status='EXIT_FAILED')))"),
                 {"intent_id": record["intent_id"],
                  "session_date": session_day,
                  "symbol": record["symbol"], "direction": record["direction"],
@@ -368,7 +373,7 @@ class PostgresLedger:
         notable = status.upper() in {
             "ACKNOWLEDGED", "BLOCKED_BEFORE_SEND", "SUBMISSION_UNKNOWN",
             "PARTIAL", "EXIT_PARTIAL", "EXIT_FAILED", "REJECTED", "FILLED",
-            "CANCELLED", "EXPIRED"}
+            "CANCELLED", "EXPIRED", "EXIT_RECOVERY"}
         with self.engine.begin() as conn:
             row = None
             if notable:
@@ -388,7 +393,8 @@ class PostgresLedger:
                          "position_id": row["position_id"]}
                 for key in ("reason", "broker_status", "failed_gates",
                             "manual_action_required", "reconciled", "remaining_quantity",
-                            "broker_order_id", "attempt"):
+                            "broker_order_id", "attempt", "cancel_attempts",
+                            "cancel_requested_for", "stage"):
                     if key in detail:
                         event[key] = detail[key]
                 conn.execute(text(
@@ -416,6 +422,83 @@ class PostgresLedger:
         with self.engine.connect() as conn:
             rows = conn.execute(text(query), params).mappings().all()
         return [dict(row) for row in rows]
+
+    def eod_exit_candidates(self) -> list[dict]:
+        with self.engine.connect() as conn:
+            rows = conn.execute(text(
+                self._ORDER_SELECT + " WHERE intent_type='EXIT' AND payload->>'reason'='EOD' "
+                "AND status NOT IN ('FILLED','BLOCKED_BEFORE_SEND') "
+                "AND (broker_order_id IS NOT NULL OR payload ? 'eod_recovery') "
+                "AND EXISTS (SELECT 1 FROM dhan_desk_v2.positions p "
+                "WHERE p.position_id=dhan_desk_v2.order_intents.position_id) "
+                "ORDER BY created_at")).mappings().all()
+        return [self._order_dict(row) for row in rows]
+
+    @contextmanager
+    def eod_exit_lock(self, intent_id: str):
+        """Cross-process ownership; released automatically if a worker dies."""
+        key = int.from_bytes(hashlib.sha256(("eod:" + intent_id).encode()).digest()[:8],
+                             "big", signed=True)
+        with self.engine.connect() as conn:
+            acquired = conn.execute(text("SELECT pg_try_advisory_lock(:key)"), {"key":key}).scalar_one()
+            try:
+                yield bool(acquired)
+            finally:
+                if acquired:
+                    conn.execute(text("SELECT pg_advisory_unlock(:key)"), {"key":key})
+
+    def claim_eod_recovery(self, intent_id: str, broker_id: str | None) -> dict | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(text(
+                self._ORDER_SELECT + " WHERE intent_id=:id FOR UPDATE"), {"id":intent_id}).mappings().first()
+            if (row is None or row["status"] == "FILLED"
+                    or row["broker_order_id"] != broker_id):
+                return None
+            conn.execute(text(
+                "UPDATE dhan_desk_v2.order_intents SET status='EXIT_RECOVERY', "
+                "payload=payload || CAST(:detail AS jsonb) "
+                "WHERE intent_id=:id"), {"id":intent_id,"detail":json.dumps({"eod_recovery":True})})
+            return self._order_dict(row)
+
+    def prepare_eod_replacement(self, intent_id: str, broker_id: str,
+                                quantity: int, submitted_at: str) -> dict | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(text(
+                self._ORDER_SELECT + " WHERE intent_id=:id FOR UPDATE"), {"id":intent_id}).mappings().first()
+            if (row is None or row["status"] != "EXIT_RECOVERY"
+                    or row["broker_order_id"] != broker_id):
+                return None
+            position = conn.execute(text(
+                "SELECT payload FROM dhan_desk_v2.positions WHERE position_id=:id FOR UPDATE"),
+                {"id":row["position_id"]}).first()
+            if position is None or int(position[0]["quantity"]) != quantity or quantity <= 0:
+                return None
+            payload = dict(row["payload"])
+            attempts = list(payload.get("eod_attempts") or [])
+            attempts.append({"broker_order_id":broker_id, "correlation_id":row["correlation_id"],
+                             "quantity":row["quantity"], "submitted_at":payload.get("submitted_at")})
+            correlation = "de" + hashlib.sha256(
+                f"{intent_id}:{len(attempts)}".encode()).hexdigest()[:28]
+            payload.update(eod_attempts=attempts, cancel_requested_for=None,
+                           known_unsent=True, cancel_attempts=0, cancel_requested_at=None,
+                           manual_action_required=False,
+                           quantity=quantity, correlation_id=correlation, eod_recovery=True,
+                           broker_order_id=None, submitted_at=submitted_at)
+            conn.execute(text(
+                "UPDATE dhan_desk_v2.order_intents SET status='SUBMITTING', "
+                "broker_order_id=NULL, correlation_id=:correlation, quantity=:quantity, "
+                "payload=CAST(:payload AS jsonb), updated_at=now() WHERE intent_id=:id"),
+                {"id":intent_id,"correlation":correlation,"quantity":quantity,
+                 "payload":json.dumps(payload)})
+            conn.execute(text(
+                "INSERT INTO dhan_desk_v2.events (session_date,event_type,detail) "
+                "VALUES (:day,'EOD_REPLACEMENT',CAST(:detail AS jsonb))"),
+                {"day":row["session_date"], "detail":json.dumps({
+                    "symbol":row["symbol"], "intent_id":intent_id,
+                    "previous_order_id":broker_id, "remaining_quantity":quantity,
+                    "retry_count":len(attempts), "order_type":"MARKET"})})
+            return {**self._order_dict(row), "quantity":quantity,
+                    "correlation_id":correlation, "broker_order_id":None, "detail":payload}
 
     def record_order_update(self, day: date, update: dict[str, Any]) -> None:
         """Annotate a live order intent without bypassing reconciliation.
@@ -450,6 +533,7 @@ class PostgresLedger:
                 conn.execute(text(
                     "UPDATE dhan_desk_v2.order_intents SET status=CASE "
                     "WHEN status='FILLED' THEN status "
+                    "WHEN intent_type='EXIT' AND payload->>'reason'='EOD' THEN status "
                     "WHEN intent_type='EXIT' THEN 'EXIT_FAILED' "
                     "ELSE :status END, "
                     "broker_order_id=COALESCE(broker_order_id,:order_id), "
@@ -690,6 +774,16 @@ class PostgresLedger:
                     session_date=session_date, symbol=symbol, opened_at=row[3],
                     exit_price=exit_value, exit_reason=exit_reason,
                     exit_intent_id=intent_id)
+                if exit_reason == "EOD":
+                    # Archive and terminal intent state must commit together.
+                    # A crash between those writes must not leave an orphaned
+                    # recovery intent after its open position has disappeared.
+                    conn.execute(text(
+                        "UPDATE dhan_desk_v2.order_intents SET status='FILLED', "
+                        "payload=payload || CAST(:detail AS jsonb),updated_at=now() "
+                        "WHERE intent_id=:id AND intent_type='EXIT' "
+                        "AND payload->>'reason'='EOD'"),
+                        {"id":intent_id,"detail":json.dumps({"reconciled":True})})
             else:
                 new_payload = dict(payload)
                 new_payload.setdefault("entry_quantity", old_quantity)

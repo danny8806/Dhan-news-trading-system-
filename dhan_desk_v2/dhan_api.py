@@ -228,6 +228,13 @@ class DhanApi:
                 "trades": self._request("GET", "/trades"),
                 "positions": self._request("GET", "/positions")}
 
+    def cancel_order(self, order_id: str) -> Any:
+        order_id = str(order_id).strip()
+        if not order_id or not all(c.isalnum() or c in "-_" for c in order_id):
+            raise ValueError("Invalid order id")
+        # One write attempt only. A timeout is resolved by subsequent reads.
+        return self._request("DELETE", f"/orders/{order_id}")
+
     def ltp(self, security_ids: list[str]) -> dict[str, float]:
         """Read a batched NSE cash LTP snapshot for feed-recovery protection."""
         ids = [str(value) for value in dict.fromkeys(security_ids) if str(value).isdecimal()]

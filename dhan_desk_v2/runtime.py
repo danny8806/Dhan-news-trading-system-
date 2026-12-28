@@ -377,16 +377,42 @@ class DhanExecutionRuntime:
 
     def _submit(self, *, kind:str, session:date, symbol:str, security_id:str,
                 direction:str, quantity:int, position_id:str|None=None,
-                reason:str|None=None, entry_context:dict|None=None) -> dict:
+                reason:str|None=None, entry_context:dict|None=None,
+                reserved_exit:dict|None=None) -> dict:
+        arguments = dict(kind=kind, session=session, symbol=symbol,
+            security_id=security_id, direction=direction, quantity=quantity,
+            position_id=position_id, reason=reason, entry_context=entry_context,
+            reserved_exit=reserved_exit)
+        locker = getattr(self.store, "eod_exit_lock", None)
+        if kind == "EXIT" and reason == "EOD" and reserved_exit is None and locker:
+            # A slow original POST must finish before recovery can replace it.
+            # The same database lock also protects separate app processes.
+            intent_id = self._intent_id(kind, session, position_id or symbol)
+            with locker(intent_id) as owned:
+                if not owned:
+                    return {"status":"DUPLICATE_OR_ALREADY_RESERVED", "intent_id":intent_id}
+                return self._submit_order(**arguments)
+        return self._submit_order(**arguments)
+
+    def _submit_order(self, *, kind:str, session:date, symbol:str, security_id:str,
+                direction:str, quantity:int, position_id:str|None=None,
+                reason:str|None=None, entry_context:dict|None=None,
+                reserved_exit:dict|None=None) -> dict:
         intent_id=self._intent_id(kind,session,position_id or symbol)
         correlation_id="dd2"+intent_id[:27]
+        if reserved_exit is not None:
+            if kind != "EXIT" or reason != "EOD" or reserved_exit["intent_id"] != intent_id:
+                raise ValueError("Invalid reserved EOD replacement")
+            correlation_id = reserved_exit["correlation_id"]
         record={"intent_id":intent_id,"correlation_id":correlation_id,
             "intent_type":kind,"session_date":session.isoformat(),"symbol":symbol,
             "security_id":security_id,"direction":direction,"quantity":quantity,
             "position_id":position_id,"status":"RESERVED","reason":reason}
         if entry_context is not None:
             record["entry_context"] = entry_context
-        if not self.store.reserve_intent(record):
+        if kind == "EXIT" and reason == "EOD":
+            record["eod_recovery"] = True
+        if reserved_exit is None and not self.store.reserve_intent(record):
             log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
                       stage="order_reserve", retry_count=0,
                       final_outcome="DUPLICATE_OR_ALREADY_RESERVED", intent_type=kind)
@@ -403,7 +429,9 @@ class DhanExecutionRuntime:
                   REQUIRED_EOD_EXIT_GATES if reason=="EOD" else REQUIRED_EXIT_GATES)
         if not self._all_passed(checks,required):
             failed=[k for k in required if checks.get(k) is not True]
-            self.store.update_intent(intent_id,"BLOCKED_BEFORE_SEND",{"failed_gates":failed})
+            state = "EXIT_RECOVERY" if reserved_exit is not None else "BLOCKED_BEFORE_SEND"
+            self.store.update_intent(intent_id,state,{"failed_gates":failed,
+                **({"known_unsent": True} if reserved_exit is not None else {})})
             log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
                       stage="order_gates", error="ReadinessGateFailed", retry_count=0,
                       final_outcome="BLOCKED_BEFORE_SEND", intent_type=kind,
@@ -445,7 +473,9 @@ class DhanExecutionRuntime:
                         {"reason": "entry_window_or_settings_changed"})
                     return {"status": "BLOCKED", "intent_id": intent_id,
                             "reason": "entry_window_or_settings_changed"}
-            self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt})
+            self.store.update_intent(intent_id,"SUBMITTING",{
+                "attempt":attempt, "submitted_at": self.clock().astimezone(IST).isoformat(),
+                **({"known_unsent":False} if reserved_exit is not None else {})})
             try:
                 result=self.broker.market_order(security_id=security_id,direction=direction,
                     quantity=quantity,correlation_id=correlation_id)
