@@ -62,8 +62,8 @@ class DeskSettings:
     entry_start: str = "09:16"
     entry_end: str = "09:30"
     entry_end_inclusive: bool = False
-    long_stop_percent: Decimal = Decimal("1")
-    short_stop_percent: Decimal = Decimal("1")
+    long_stop_percent: Decimal | None = None
+    short_stop_percent: Decimal | None = None
     trail_enabled: bool = False
     long_trail_percent: Decimal = Decimal("1")
     short_trail_percent: Decimal = Decimal("1")
@@ -122,12 +122,14 @@ class DeskSettings:
             raise ValueError("entry_end must be after the selected ORB completion time")
         if self.timed_exit and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", self.timed_exit):
             raise ValueError("timed_exit must use HH:MM")
-        for key in ("long_stop_percent", "short_stop_percent", "long_trail_percent", "short_trail_percent", "target_percent", "break_even_percent", "trail_activation_percent"):
+        for key in ("long_trail_percent", "short_trail_percent", "target_percent", "break_even_percent", "trail_activation_percent"):
             value = getattr(self, key)
             if not value.is_finite() or value < 0 or value >= 100:
                 raise ValueError(f"{key} must be between 0 and 100")
-        if self.stop_mode in {"PERCENT", "BOTH"} and min(self.long_stop_percent,self.short_stop_percent) <= 0:
-            raise ValueError("long and short stop percentages must be positive when percent stops are enabled")
+        for key in ("long_stop_percent", "short_stop_percent"):
+            value = getattr(self, key)
+            if value is not None and (not value.is_finite() or value <= 0 or value >= 100):
+                raise ValueError(f"{key} must be between 0 and 100 when set")
         if self.trail_enabled and min(self.long_trail_percent,self.short_trail_percent) <= 0:
             raise ValueError("long and short trail percentages must be positive when trailing is enabled")
         if self.target_enabled and self.target_percent <= 0:
@@ -172,7 +174,7 @@ def stop_price(*, direction: str, fill: Decimal, mode: str, percent: Decimal,
     if mode == "ORB_HIGH_LOW":
         value = orb_low if direction == "LONG" else orb_high
     elif mode in {"PERCENT", "BOTH"}:
-        percent = (long_percent if direction == "LONG" else short_percent) or percent
+        directional_percent = long_percent if direction == "LONG" else short_percent\n        if directional_percent is not None:\n            percent = directional_percent
         if not percent.is_finite() or percent <= 0 or percent >= 100:
             raise ValueError("invalid stop percentage")
         ratio = percent / Decimal(100)
