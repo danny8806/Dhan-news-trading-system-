@@ -382,6 +382,8 @@ def runtime_readiness() -> dict[str, bool | float | None]:
             "market_feed_fresh": feed_ok,
             "market_window": in_entry_window,
             "live_switch": live_switch,
+        "entry_ready": bool(dhan_ok and ledger_ok and current.get("locked") and mapping_complete and live_switch and in_entry_window),
+        "exit_ready": dhan_ok,
         }
     return {
         "dhan_authenticated": dhan_ok,
@@ -1119,6 +1121,8 @@ def get_settings():
 @app.put("/api/settings", dependencies=[Depends(require_login), Depends(require_origin)])
 def put_settings(body: SettingsBody):
     db = _ledger()
+    if db.read_control():
+        raise HTTPException(409, "Turn the live switch OFF before changing settings")
     previous = db.settings()
     try:
         policy = DeskSettings(size_mode=body.size_mode, quantity=body.quantity,
