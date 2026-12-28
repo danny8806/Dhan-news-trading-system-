@@ -174,7 +174,9 @@ def stop_price(*, direction: str, fill: Decimal, mode: str, percent: Decimal,
     if mode == "ORB_HIGH_LOW":
         value = orb_low if direction == "LONG" else orb_high
     elif mode in {"PERCENT", "BOTH"}:
-        directional_percent = long_percent if direction == "LONG" else short_percent\n        if directional_percent is not None:\n            percent = directional_percent
+        directional_percent = long_percent if direction == "LONG" else short_percent
+        if directional_percent is not None:
+            percent = directional_percent
         if not percent.is_finite() or percent <= 0 or percent >= 100:
             raise ValueError("invalid stop percentage")
         ratio = percent / Decimal(100)
