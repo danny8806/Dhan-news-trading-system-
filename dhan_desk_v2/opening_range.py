@@ -71,8 +71,8 @@ def extract_closed_candles(payload: dict, session: date, now: datetime,
 
 def extract_opening_range(payload: dict, session: date, now: datetime,
                           minutes: int = 1) -> dict:
-    if minutes not in {1, 2}:
-        raise ValueError("ORB window must be 1 or 2 minutes")
+    if minutes not in {1, 2, 3, 5}:
+        raise ValueError("ORB window must be 1, 2, 3, or 5 minutes")
     start = datetime.combine(session, time(9, 15), IST)
     end = start + timedelta(minutes=minutes)
     if now.astimezone(IST) < end:

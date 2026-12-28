@@ -340,8 +340,8 @@ class DhanSessionCoordinator:
             return 1
         settings=self.settings_provider()
         value=int(getattr(settings,"orb_minutes",1))
-        if value not in {1,2}:
-            raise ValueError("ORB window must be 1 or 2 minutes")
+        if value not in {1,2,3,5}:
+            raise ValueError("ORB window must be 1, 2, 3, or 5 minutes")
         return value
 
     def _fetch_opening_candle(self, stop:threading.Event, day:date,

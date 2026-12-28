@@ -30,7 +30,7 @@ def payload(minutes):
             "close": [100.5 + i for i in range(minutes)]}
 
 
-@pytest.mark.parametrize("minutes", [1, 2])
+@pytest.mark.parametrize("minutes", [1, 2, 3, 5])
 def test_selected_orb_aggregates_exact_first_n_candles(minutes):
     result = extract_opening_range(payload(minutes), DAY,
         datetime(2026, 12, 18, 9, 15 + minutes, 1, tzinfo=IST), minutes)
@@ -41,7 +41,7 @@ def test_selected_orb_aggregates_exact_first_n_candles(minutes):
     assert result["close"] == Decimal(str(100.5 + minutes - 1))
 
 
-@pytest.mark.parametrize("minutes", [1, 2])
+@pytest.mark.parametrize("minutes", [1, 2, 3, 5])
 def test_orb_cannot_be_used_before_full_window_or_with_missing_candle(minutes):
     with pytest.raises(ValueError, match="not complete"):
         extract_opening_range(payload(minutes), DAY,
@@ -53,6 +53,35 @@ def test_orb_cannot_be_used_before_full_window_or_with_missing_candle(minutes):
         with pytest.raises(ValueError, match="aligned|consecutive"):
             extract_opening_range(broken, DAY,
                 datetime(2026, 12, 18, 9, 15 + minutes, 1, tzinfo=IST), minutes)
+
+
+@pytest.mark.parametrize("minutes", [1, 2, 3, 5])
+def test_runtime_releases_entry_only_after_selected_orb_window(minutes):
+    now = [datetime(2026, 12, 18, 9, 14 + minutes, 59, tzinfo=IST)]
+    settings = DeskSettings(orb_minutes=minutes, quantity=1)
+    broker = Broker()
+    runtime = DhanExecutionRuntime(broker=broker, store=Store(),
+        readiness=lambda: dict.fromkeys(("dhan_authenticated", "mapping_fresh",
+            "opening_candle_complete", "live_switch"), True),
+        settings=lambda: settings, clock=lambda: now[0])
+    opening = extract_opening_range(payload(minutes), DAY,
+        datetime(2026, 12, 18, 9, 15 + minutes, 1, tzinfo=IST), minutes)
+    runtime.load_session(DAY, [{"symbol": "ABC", "direction": "LONG"}],
+        {"ABC": {"security_id": "101"}}, {"ABC": opening})
+    try:
+        def tick(price):
+            stamp = now[0].astimezone(timezone.utc)
+            return runtime.on_tick(Tick("101", price, stamp, 1, stamp))
+        tick(Decimal("100"))
+        assert tick(opening["high"] + 1) == []
+        assert not broker.calls
+        now[0] = now[0].replace(minute=15 + minutes, second=1)
+        tick(Decimal("100"))
+        result = tick(opening["high"] + 1)
+        assert result[0]["status"] == "ACKNOWLEDGED"
+        assert len(broker.calls) == 1
+    finally:
+        runtime.stop()
 
 
 @pytest.mark.parametrize("minutes", [1, 2, 3, 5])

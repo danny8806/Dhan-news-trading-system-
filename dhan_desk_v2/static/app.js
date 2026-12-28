@@ -664,7 +664,7 @@ function validateSettingsValues(values) {
   if (!["SIGNAL_DIRECTION", "FIRST_CROSS_ANY_DIRECTION"].includes(values.trigger_mode)) {
     return { ok: false, message: "unsupported ORB trigger mode" };
   }
-  if (![1, 2].includes(Number(values.orb_minutes))) return { ok: false, message: "Choose a 1 or 2 minute ORB" };
+  if (![1, 2, 3, 5].includes(Number(values.orb_minutes))) return { ok: false, message: "Choose a 1, 2, 3 or 5 minute ORB" };
   if (![0, 1, 2, 3, 5].includes(Number(values.trailing_candle_minutes))) return { ok: false, message: "Choose a valid trailing candle interval" };
   const numericSettings = [
     ["long_stop_percent", .1, 20], ["short_stop_percent", .1, 20],

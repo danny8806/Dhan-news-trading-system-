@@ -98,8 +98,8 @@ class DeskSettings:
         if (not re.fullmatch(EOD_TIME_PATTERN, self.eod_time)
                 or self.eod_time > DHAN_LATEST_MANAGED_EXIT):
             raise ValueError(f"eod_time must be between 09:17 and {DHAN_LATEST_MANAGED_EXIT} IST")
-        if self.orb_minutes not in {1, 2}:
-            raise ValueError("orb_minutes must be 1 or 2")
+        if self.orb_minutes not in {1, 2, 3, 5}:
+            raise ValueError("orb_minutes must be 1, 2, 3, or 5")
         if self.trailing_candle_minutes not in {0, 1, 2, 3, 5}:
             raise ValueError("trailing_candle_minutes must be 0 (same as ORB), 1, 2, 3, or 5")
         fixed = self.fixed_stop_enabled
