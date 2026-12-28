@@ -19,7 +19,7 @@ const GATE_LABELS = {
   mapping_fresh: "session mapping",
   opening_candle_complete: "09:15 opening candle",
   market_feed_fresh: "market feed",
-  market_window: "09:16–09:30 entry window",
+  market_window: "Selected ORB entry window",
   live_switch: "LIVE switch"
 };
 const FAILED_EXIT_STATUSES = new Set(["REJECTED", "EXIT_FAILED", "BLOCKED_BEFORE_SEND"]);
@@ -352,8 +352,11 @@ function renderReadiness() {
 
   const rangesReady = mm.opening_ranges_ready || 0;
   const selected = mm.selected_count || 0;
+  const orb = state.orb_monitor || {};
+  const orbMinutes = Number(orb.orb_minutes || state.settings?.orb_minutes || 1);
+  const readyAfter = orb.opening_candle_ready_after || `09:${String(15 + orbMinutes).padStart(2, "0")}`;
   $("rangeState").textContent = selected
-    ? `${rangesReady}/${selected} opening ranges ready · 09:15 candle evaluated after 09:16 IST`
+    ? `${rangesReady}/${selected} opening ranges ready · first ${orbMinutes} minute${orbMinutes === 1 ? "" : "s"} · entries after ${readyAfter} IST`
     : "No session symbols mapped yet";
   setGateState("rangeGateState", readiness.opening_candle_complete === true, "WAIT");
 
@@ -363,6 +366,8 @@ function renderReadiness() {
     + (age !== null ? ` · last tick ${age.toFixed(1)}s ago` : " · no accepted tick yet")
     + ` · entry window ${readiness.market_window ? "OPEN" : "CLOSED"}`;
   setGateState("feedGateState", readiness.market_feed_fresh === true, "WAIT");
+  const windowLabel = $("entryWindowLabel");
+  if (windowLabel) windowLabel.textContent = `Entry window · ${orb.entry_window_start || readyAfter}–${orb.entry_window_end || "09:30"} IST`;
 
   const authState = String((state.dhan_auth || {}).state || "UNKNOWN");
   $("runtimeState").textContent = `${state.execution_runtime === "CONNECTED" ? "Runtime connected" : "Runtime not connected"}`
@@ -611,13 +616,33 @@ function renderSelectionGroups() {
 /* ── Strategy & risk settings ────────────────────────── */
 
 function readSettingsForm() {
+  const checked = (id) => Boolean($(id).checked);
   return {
     size_mode: $("sizeMode").value,
     quantity: $("quantity").value,
     capital_per_stock: $("capital").value,
     trigger_mode: $("triggerMode").value,
-    stop_mode: $("stopMode").value,
-    stop_percent: $("stopPercent").value,
+    orb_minutes: Number($("orbMinutes").value),
+    trailing_candle_minutes: Number($("trailingCandleMinutes").value),
+    fixed_stop_enabled: checked("fixedStopEnabled"),
+    opposite_orb_stop_enabled: checked("oppositeOrbStopEnabled"),
+    long_stop_percent: $("longStopPercent").value,
+    short_stop_percent: $("shortStopPercent").value,
+    trailing_stop_enabled: checked("trailingStopEnabled"),
+    long_trail_percent: $("longTrailPercent").value,
+    short_trail_percent: $("shortTrailPercent").value,
+    trail_stage_enabled: checked("trailStageEnabled"),
+    long_trail_stage2_percent: $("longTrailStage2Percent").value,
+    short_trail_stage2_percent: $("shortTrailStage2Percent").value,
+    trail_activation_percent: $("trailActivationPercent").value,
+    trail_stage2_activation_percent: $("trailStage2ActivationPercent").value,
+    trail_reference: $("trailReference").value,
+    break_even_enabled: checked("breakEvenEnabled"),
+    break_even_percent: $("breakEvenPercent").value,
+    target_enabled: checked("targetEnabled"),
+    target_percent: $("targetPercent").value,
+    stop_mode: checked("fixedStopEnabled") ? "PERCENT" : checked("oppositeOrbStopEnabled") ? "ORB_HIGH_LOW" : "OFF",
+    stop_percent: $("longStopPercent").value,
     eod_time: $("eodTime").value
   };
 }
@@ -639,14 +664,28 @@ function validateSettingsValues(values) {
   if (!["SIGNAL_DIRECTION", "FIRST_CROSS_ANY_DIRECTION"].includes(values.trigger_mode)) {
     return { ok: false, message: "unsupported ORB trigger mode" };
   }
-  if (!["OFF", "ORB_HIGH_LOW", "PERCENT"].includes(values.stop_mode)) {
-    return { ok: false, message: "unsupported stop mode" };
+  if (![1, 2].includes(Number(values.orb_minutes))) return { ok: false, message: "Choose a 1 or 2 minute ORB" };
+  if (![0, 1, 2, 3, 5].includes(Number(values.trailing_candle_minutes))) return { ok: false, message: "Choose a valid trailing candle interval" };
+  const numericSettings = [
+    ["long_stop_percent", .1, 20], ["short_stop_percent", .1, 20],
+    ["long_trail_percent", .5, 2], ["short_trail_percent", .5, 2],
+    ["long_trail_stage2_percent", .5, 2], ["short_trail_stage2_percent", .5, 2],
+    ["trail_activation_percent", 0, 20], ["trail_stage2_activation_percent", .1, 20],
+    ["break_even_percent", .1, 20], ["target_percent", .1, 20]
+  ];
+  for (const [key, min, max] of numericSettings) {
+    const raw = String(values[key] ?? "").trim();
+    const parsed = Number(raw);
+    if (!raw || !Number.isFinite(parsed) || parsed < min || parsed > max) {
+      return { ok: false, message: `${key} must be between ${min} and ${max}` };
+    }
   }
-  const stopRaw = String(values.stop_percent ?? "").trim();
-  const stopPercent = Number(stopRaw);
-  if (!stopRaw || !Number.isFinite(stopPercent) || stopPercent < 0.1 || stopPercent > 20) {
-    return { ok: false, message: "stop_percent must be between 0.1 and 20" };
+  if (values.trail_stage_enabled && values.trailing_stop_enabled &&
+      (Number(values.long_trail_stage2_percent) > Number(values.long_trail_percent) ||
+       Number(values.short_trail_stage2_percent) > Number(values.short_trail_percent))) {
+    return { ok: false, message: "Stage 2 trail must be no wider than Stage 1" };
   }
+  if (values.trail_reference !== "CLOSE") return { ok: false, message: "Trailing uses completed candle closes" };
   if (!EOD_PATTERN.test(String(values.eod_time ?? ""))) {
     return { ok: false, message: "eod_time must be between 09:17 and 15:30 IST" };
   }
@@ -657,8 +696,27 @@ function validateSettingsValues(values) {
       quantity,
       capital_per_stock: capitalRaw,
       trigger_mode: values.trigger_mode,
+      orb_minutes: Number(values.orb_minutes),
+      trailing_candle_minutes: Number(values.trailing_candle_minutes),
+      fixed_stop_enabled: values.fixed_stop_enabled,
+      opposite_orb_stop_enabled: values.opposite_orb_stop_enabled,
+      long_stop_percent: String(values.long_stop_percent),
+      short_stop_percent: String(values.short_stop_percent),
+      trailing_stop_enabled: values.trailing_stop_enabled,
+      long_trail_percent: String(values.long_trail_percent),
+      short_trail_percent: String(values.short_trail_percent),
+      trail_stage_enabled: values.trail_stage_enabled,
+      long_trail_stage2_percent: String(values.long_trail_stage2_percent),
+      short_trail_stage2_percent: String(values.short_trail_stage2_percent),
+      trail_activation_percent: String(values.trail_activation_percent),
+      trail_stage2_activation_percent: String(values.trail_stage2_activation_percent),
+      trail_reference: values.trail_reference,
+      break_even_enabled: values.break_even_enabled,
+      break_even_percent: String(values.break_even_percent),
+      target_enabled: values.target_enabled,
+      target_percent: String(values.target_percent),
       stop_mode: values.stop_mode,
-      stop_percent: stopRaw,
+      stop_percent: String(values.long_stop_percent),
       eod_time: values.eod_time
     }
   };
@@ -669,8 +727,25 @@ function hydrateSettingsForm(saved) {
   $("quantity").value = String(saved.quantity ?? 2);
   $("capital").value = String(saved.capital_per_stock ?? "100000");
   $("triggerMode").value = String(saved.trigger_mode || "SIGNAL_DIRECTION");
-  $("stopMode").value = String(saved.stop_mode || "OFF");
-  $("stopPercent").value = String(saved.stop_percent ?? "1");
+  $("orbMinutes").value = String(saved.orb_minutes ?? 1);
+  $("trailingCandleMinutes").value = String(saved.trailing_candle_minutes ?? 0);
+  $("fixedStopEnabled").checked = saved.fixed_stop_enabled ?? saved.stop_mode === "PERCENT";
+  $("oppositeOrbStopEnabled").checked = saved.opposite_orb_stop_enabled ?? saved.stop_mode === "ORB_HIGH_LOW";
+  $("longStopPercent").value = String(saved.long_stop_percent ?? saved.stop_percent ?? "1");
+  $("shortStopPercent").value = String(saved.short_stop_percent ?? saved.stop_percent ?? "1");
+  $("trailingStopEnabled").checked = Boolean(saved.trailing_stop_enabled);
+  $("longTrailPercent").value = String(saved.long_trail_percent ?? "1");
+  $("shortTrailPercent").value = String(saved.short_trail_percent ?? "1");
+  $("trailStageEnabled").checked = saved.trail_stage_enabled !== false;
+  $("longTrailStage2Percent").value = String(saved.long_trail_stage2_percent ?? "0.5");
+  $("shortTrailStage2Percent").value = String(saved.short_trail_stage2_percent ?? "0.5");
+  $("trailActivationPercent").value = String(saved.trail_activation_percent ?? "0");
+  $("trailStage2ActivationPercent").value = String(saved.trail_stage2_activation_percent ?? "1");
+  $("trailReference").value = String(saved.trail_reference || "HIGH_LOW");
+  $("breakEvenEnabled").checked = Boolean(saved.break_even_enabled);
+  $("breakEvenPercent").value = String(saved.break_even_percent ?? "1");
+  $("targetEnabled").checked = Boolean(saved.target_enabled);
+  $("targetPercent").value = String(saved.target_percent ?? "1");
   $("eodTime").value = String(saved.eod_time || "15:00");
 }
 
@@ -686,10 +761,14 @@ function settingsSummaryChips(saved) {
   }
   const trigger = String(saved.trigger_mode || "SIGNAL_DIRECTION");
   chips.push(trigger === "FIRST_CROSS_ANY_DIRECTION" ? "First cross · either direction" : "Signal direction only");
-  const stop = String(saved.stop_mode || "OFF");
-  if (stop === "ORB_HIGH_LOW") chips.push("Stop · ORB high/low");
-  else if (stop === "PERCENT") chips.push(`Stop · ${escapeHtml(saved.stop_percent ?? "—")}% from fill`);
-  else chips.push("Stop loss · Off");
+  chips.push(`ORB · first ${escapeHtml(saved.orb_minutes ?? 1)} minute${Number(saved.orb_minutes ?? 1) === 1 ? "" : "s"}`);
+  const trailInterval = Number(saved.trailing_candle_minutes || saved.orb_minutes || 1);
+  chips.push(`Trail candles · ${trailInterval}m close`);
+  if (saved.fixed_stop_enabled ?? saved.stop_mode === "PERCENT") chips.push(`Fixed SL · L ${escapeHtml(saved.long_stop_percent ?? saved.stop_percent ?? "—")}% / S ${escapeHtml(saved.short_stop_percent ?? saved.stop_percent ?? "—")}%`);
+  if (saved.opposite_orb_stop_enabled ?? saved.stop_mode === "ORB_HIGH_LOW") chips.push("Opposite ORB stop");
+  if (saved.trailing_stop_enabled) chips.push(`Trail · L ${escapeHtml(saved.long_trail_percent ?? "—")}% / S ${escapeHtml(saved.short_trail_percent ?? "—")}%`);
+  if (saved.break_even_enabled) chips.push(`Breakeven · ${escapeHtml(saved.break_even_percent ?? "1")}%`);
+  if (saved.target_enabled) chips.push(`Target · ${escapeHtml(saved.target_percent ?? "—")}%`);
   chips.push(`EOD exit · ${escapeHtml(saved.eod_time || "—")} IST`);
   return chips.map(text => `<span class="summary-chip">${text}</span>`).join("");
 }
@@ -737,8 +816,6 @@ function syncSettingControls() {
   const sizeMode = $("sizeMode").value;
   $("quantityWrap").classList.toggle("hidden", sizeMode !== "QUANTITY");
   $("capitalWrap").classList.toggle("hidden", sizeMode !== "CAPITAL");
-  const stopMode = $("stopMode").value;
-  $("stopPercentWrap").classList.toggle("hidden", stopMode !== "PERCENT");
   for (const element of $("settingsForm").querySelectorAll("input,select")) {
     element.disabled = liveOn || settingsSaving;
   }
@@ -749,7 +826,12 @@ function settingsKey(settings) {
   const saved = settings && typeof settings === "object" ? settings : {};
   return JSON.stringify([
     "capital_per_stock", "eod_time", "quantity", "size_mode",
-    "stop_mode", "stop_percent", "trigger_mode"
+    "stop_mode", "stop_percent", "trigger_mode", "orb_minutes", "trailing_candle_minutes",
+    "fixed_stop_enabled", "opposite_orb_stop_enabled", "long_stop_percent", "short_stop_percent",
+    "trailing_stop_enabled", "long_trail_percent", "short_trail_percent", "trail_stage_enabled",
+    "long_trail_stage2_percent", "short_trail_stage2_percent", "trail_activation_percent",
+    "trail_stage2_activation_percent", "trail_reference", "break_even_enabled",
+    "break_even_percent", "target_enabled", "target_percent"
   ].map(key => [key, saved[key] === undefined || saved[key] === null ? null : String(saved[key])]));
 }
 
@@ -904,6 +986,11 @@ function renderPositions() {
     const markTitle = markAge !== null ? `Tick age ${markAge.toFixed(1)}s` : "No accepted tick";
     const stopText = position.stop_price === null || position.stop_price === undefined
       ? "OFF" : formatPrice(position.stop_price);
+    const stopMeta = `${humanize(position.active_stop_mode || "OFF")}`
+      + (position.trail_stage ? ` · trail ${position.trail_stage}` : "");
+    const candleMeta = position.last_processed_candle
+      ? `Last closed candle ${String(position.last_processed_candle).replace("T", " ").slice(0, 16)}`
+      : "No closed candle processed";
     const pnlHtml = pnl === null
       ? '<span class="muted">—</span>'
       : `<span class="pnl-value ${pnlClass(pnl)}">${escapeHtml(formatMoney(pnl))}</span>`
@@ -916,7 +1003,9 @@ function renderPositions() {
       + `<td class="num" data-label="Mark" title="${escapeHtml(markTitle)}"><span class="mono">${escapeHtml(formatPrice(mark))}</span>`
         + (position.mark_stale ? ' <span class="stale-flag">stale</span>' : "") + `</td>`
       + `<td class="num" data-label="P&amp;L">${pnlHtml}</td>`
-      + `<td class="num" data-label="Stop">${escapeHtml(stopText)}</td>`
+      + `<td class="num" data-label="Stop"><span>${escapeHtml(stopText)}</span>`
+        + `<span class="pnl-sub">${escapeHtml(stopMeta)}</span>`
+        + `<span class="pnl-sub">${escapeHtml(candleMeta)}</span></td>`
       + `<td data-label="State">${positionStateBadges(position)}</td>`
       + `<td class="col-action" data-label="Action"><button class="btn btn-exit btn-sm" type="button" data-close-id="${escapeHtml(position.position_id)}"`
         + `${disabled ? " disabled" : ""} title="${escapeHtml(title)}">${escapeHtml(label)}</button></td>`

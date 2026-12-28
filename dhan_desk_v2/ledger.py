@@ -163,6 +163,10 @@ class PostgresLedger:
 
     def update_settings(self, payload: dict[str, Any]) -> None:
         with self.engine.begin() as conn:
+            live = conn.execute(text(
+                "SELECT live_switch FROM dhan_desk_v2.control WHERE id=1 FOR UPDATE")).scalar_one()
+            if live:
+                raise ValueError("Turn the live switch OFF before changing settings")
             conn.execute(text("UPDATE dhan_desk_v2.settings SET payload=CAST(:payload AS jsonb),updated_at=now() WHERE id=1"),
                          {"payload": json.dumps(payload)})
 
@@ -206,7 +210,6 @@ class PostgresLedger:
             active_params).scalar())
 
     @staticmethod
-    @staticmethod
     def _assert_selection_change_allowed(conn, day: date) -> None:
         # The live switch controls broker dispatch only.
         return None
@@ -234,24 +237,33 @@ class PostgresLedger:
     def scheduled_reset_selection(self, day: date, reset_at: datetime) -> str:
         """Idempotently clear one session's active selection for maintenance."""
         with self.engine.begin() as conn:
-            self._assert_selection_change_allowed(conn, day)
+            session_query = text(
+                "SELECT selection,locked,updated_at FROM dhan_desk_v2.sessions "
+                "WHERE session_date=:day FOR UPDATE")
+            args = {"day": day}
+            session = conn.execute(session_query, args).first()
+            if session is None:
+                conn.execute(text(
+                    "INSERT INTO dhan_desk_v2.sessions (session_date) VALUES (:day) "
+                    "ON CONFLICT (session_date) DO NOTHING"), args)
+                session = conn.execute(session_query, args).first()
             marker = conn.execute(text(
                 "SELECT outcome,reset_at,updated_at FROM dhan_desk_v2.session_resets "
-                "WHERE session_date=:day FOR UPDATE"), {"day": day}).first()
+                "WHERE session_date=:day"), args).first()
+            has_selection = session[0] is not None or session[1]
             if marker is not None:
-                marker_outcome, marker_reset_at, marker_updated_at = (
-                    str(marker[0]), marker[1], marker[2])
-                session = conn.execute(text(
-                    "SELECT selection,locked,updated_at FROM dhan_desk_v2.sessions "
-                    "WHERE session_date=:day"), {"day": day}).first()
+                if marker[0] == "SKIPPED_NEWER_SELECTION" or (
+                        has_selection and session[2] > marker[2]):
+                    return "SKIPPED_NEWER_SELECTION"
+                return "ALREADY_RESET"
+            if has_selection and session[2] > reset_at:
+                outcome = "SKIPPED_NEWER_SELECTION"
+            else:
                 conn.execute(text(
-                "INSERT INTO dhan_desk_v2.sessions (session_date) VALUES (:day) "
-                "ON CONFLICT (session_date) DO NOTHING"), {"day": day})
-            conn.execute(text(
-                "UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,"
-                "locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() "
-                "WHERE session_date=:day"), {"day": day})
-            outcome = "RESET"
+                    "UPDATE dhan_desk_v2.sessions SET selection=NULL,selection_sha256=NULL,"
+                    "locked=FALSE,mapping=NULL,mapping_sha256=NULL,mapped_at=NULL,updated_at=now() "
+                    "WHERE session_date=:day"), args)
+                outcome = "RESET"
             conn.execute(text(
                 "INSERT INTO dhan_desk_v2.session_resets(session_date,reset_at,outcome) "
                 "VALUES (:day,:reset_at,:outcome)"),
@@ -721,6 +733,34 @@ class PostgresLedger:
                 "updated_at=now() WHERE position_id=:position_id"),
                 {"position_id": position_id, "payload": json.dumps(payload)})
 
+    def update_position_state(self, position_id: str, stop_price,
+                              favorable_extreme, trail_stage: int,
+                              entry_bar_index: int | None = None,
+                              last_processed_candle: str | None = None,
+                              entry_at: str | None = None) -> None:
+        """Persist the synthetic protective stop and candle-trail state atomically."""
+        with self.engine.begin() as conn:
+            row = conn.execute(text(
+                "SELECT payload FROM dhan_desk_v2.positions WHERE position_id=:position_id FOR UPDATE"),
+                {"position_id": position_id}).first()
+            if row is None:
+                return
+            payload = dict(row[0] or {})
+            payload["stop_price"] = None if stop_price is None else str(stop_price)
+            payload["favorable_extreme"] = (None if favorable_extreme is None
+                                               else str(favorable_extreme))
+            payload["trail_stage"] = int(trail_stage)
+            if entry_bar_index is not None:
+                payload["entry_bar_index"] = int(entry_bar_index)
+            if last_processed_candle is not None:
+                payload["last_processed_candle"] = str(last_processed_candle)
+            if entry_at is not None:
+                payload["entry_at"] = str(entry_at)
+            conn.execute(text(
+                "UPDATE dhan_desk_v2.positions SET payload=CAST(:payload AS jsonb), "
+                "updated_at=now() WHERE position_id=:position_id"),
+                {"position_id": position_id, "payload": json.dumps(payload)})
+
     def open_positions(self, day: date | None = None):
         from dhan_desk_v2.runtime import Position
         query = "SELECT position_id,session_date,payload FROM dhan_desk_v2.positions"
@@ -741,7 +781,19 @@ class PostgresLedger:
                 average_fill=Decimal(str(p["average_fill"])),
                 opening_high=Decimal(str(p["opening_high"])),
                 opening_low=Decimal(str(p["opening_low"])),
-                stop_price=None if p.get("stop_price") is None else Decimal(str(p["stop_price"]))))
+                stop_price=None if p.get("stop_price") is None else Decimal(str(p["stop_price"])),
+                favorable_extreme=(None if p.get("favorable_extreme") is None
+                                   else Decimal(str(p["favorable_extreme"]))),
+                trail_stage=int(p.get("trail_stage") or 0),
+                target_price=(None if p.get("target_price") is None
+                              else Decimal(str(p["target_price"]))),
+                initial_stop_price=(None if p.get("initial_stop_price") is None
+                                    else Decimal(str(p["initial_stop_price"]))),
+                risk_settings=dict(p.get("risk_settings") or {}),
+                entry_bar_index=(None if p.get("entry_bar_index") is None
+                                 else int(p["entry_bar_index"])),
+                entry_at=p.get("entry_at"),
+                last_processed_candle=p.get("last_processed_candle")))
         return positions
 
     def list_positions(self, day: date | None = None) -> list[dict[str, Any]]:
@@ -771,7 +823,17 @@ class PostgresLedger:
                 "opening_low": _number(payload.get("opening_low"), 4),
                 "stop_price": (_number(payload.get("stop_price"), 4)
                                if payload.get("stop_price") is not None else None),
+                "initial_stop_price": (_number(payload.get("initial_stop_price"), 4)
+                                       if payload.get("initial_stop_price") is not None else None),
+                "favorable_extreme": (_number(payload.get("favorable_extreme"), 4)
+                                      if payload.get("favorable_extreme") is not None else None),
+                "trail_stage": int(payload.get("trail_stage") or 0),
+                "target_price": (_number(payload.get("target_price"), 4)
+                                 if payload.get("target_price") is not None else None),
+                "risk_settings": dict(payload.get("risk_settings") or {}),
                 "intent_id": payload.get("intent_id"),
+                "entry_at": payload.get("entry_at"),
+                "last_processed_candle": payload.get("last_processed_candle"),
                 "opened_at": _iso(row["opened_at"]),
                 "updated_at": _iso(row["updated_at"])})
         return output
@@ -784,7 +846,18 @@ class PostgresLedger:
                    "average_fill": str(position.average_fill),
                    "opening_high": str(position.opening_high),
                    "opening_low": str(position.opening_low),
-                   "stop_price": None if position.stop_price is None else str(position.stop_price)}
+                   "stop_price": None if position.stop_price is None else str(position.stop_price),
+                   "initial_stop_price": (None if position.initial_stop_price is None
+                                          else str(position.initial_stop_price)),
+                   "favorable_extreme": (None if position.favorable_extreme is None
+                                         else str(position.favorable_extreme)),
+                   "trail_stage": int(position.trail_stage),
+                   "target_price": (None if position.target_price is None
+                                    else str(position.target_price)),
+                   "risk_settings": dict(position.risk_settings or {}),
+                   "entry_bar_index": position.entry_bar_index,
+                   "entry_at": position.entry_at,
+                   "last_processed_candle": position.last_processed_candle}
         with self.engine.begin() as conn:
             existing = conn.execute(text(
                 "SELECT position_id FROM dhan_desk_v2.positions WHERE position_id=:position_id"),

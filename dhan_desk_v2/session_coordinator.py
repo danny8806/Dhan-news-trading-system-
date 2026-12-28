@@ -30,13 +30,14 @@ def _configured_stale_seconds() -> float:
 class DhanSessionCoordinator:
     def __init__(self, *, api, ledger, clock=lambda:datetime.now(IST),
                  feed_factory=FeedSupervisor, on_tick_callback=None,
-                 on_opening_range_callback=None):
+                 on_opening_range_callback=None, settings_provider=None):
         self.api=api
         self.ledger=ledger
         self.clock=clock
         self.feed_state="WAITING_FOR_MAPPING"
         self.on_tick_callback=on_tick_callback
         self.on_opening_range_callback=on_opening_range_callback
+        self.settings_provider=settings_provider
         self._guard=threading.RLock()
         self._stop=threading.Event()
         self._candle_thread:threading.Thread|None=None
@@ -135,6 +136,32 @@ class DhanSessionCoordinator:
                 name="dhan-v2-opening-range",daemon=True)
             self._candle_thread.start()
 
+    def refresh_opening_ranges(self) -> None:
+        """Restart only the candle fetcher after an ORB setting change.
+
+        The quote feed remains connected; no entry is possible until the
+        runtime receives ranges matching the saved ORB duration.
+        """
+        with self._guard:
+            day = self._session_date
+            has_mapping = bool(self._mapping)
+            old_thread = self._candle_thread
+            old_stop = self._stop
+            if old_thread and old_thread.is_alive():
+                old_stop.set()
+        if old_thread and old_thread.is_alive():
+            old_thread.join(timeout=15)
+            if old_thread.is_alive():
+                raise RuntimeError("Previous opening-candle task has not stopped")
+        if day is None or not has_mapping:
+            return
+        with self._guard:
+            self._stop = threading.Event()
+            self._candle_thread = threading.Thread(
+                target=self._opening_candle_loop, args=(self._stop, day),
+                name="dhan-v2-opening-range", daemon=True)
+            self._candle_thread.start()
+
     def _on_feed_state(self,state:str) -> None:
         self.feed_state=state
 
@@ -206,7 +233,18 @@ class DhanSessionCoordinator:
             now=self.clock().astimezone(IST)
             if now.date()!=day or now.time()>=time(9,30):
                 return
-            if now.time()>=time(9,16,1):
+            try:
+                minutes = self._orb_minutes()
+            except Exception as exc:
+                log_event(logger, logging.WARNING, "dhan.opening_candle",
+                          stage="opening_settings_read", error=exc, retry_count=0,
+                          final_outcome="RETRY_QUEUED")
+                stop.wait(self._candle_retry_interval)
+                continue
+            target=now.replace(hour=9,minute=15,second=0,microsecond=0)
+            from datetime import timedelta
+            target=target+timedelta(minutes=minutes,seconds=1)
+            if now>=target:
                 with self._guard:
                     mapping=dict(self._mapping)
                 try:
@@ -216,9 +254,17 @@ class DhanSessionCoordinator:
                     log_event(logger, logging.WARNING, "dhan.opening_candle",
                               stage="opening_candle_ledger", error=exc, retry_count=0,
                               final_outcome="EXISTING_LOOKUP_FAILED")
-                pending={symbol:row for symbol,row in mapping.items() if symbol not in existing}
+                def range_matches(symbol: str) -> bool:
+                    try:
+                        saved = existing.get(symbol)
+                        return (isinstance(saved, dict)
+                                and int(saved.get("minutes", 1)) == minutes)
+                    except (TypeError, ValueError):
+                        return False
+                pending={symbol:row for symbol,row in mapping.items()
+                         if not range_matches(symbol)}
                 # Drop retry items that were resolved elsewhere or are no longer mapped.
-                retry_queue=[symbol for symbol in retry_queue if symbol in pending and symbol not in existing]
+                retry_queue=[symbol for symbol in retry_queue if symbol in pending]
                 if not pending and not retry_queue:
                     return
                 fresh=[symbol for symbol in pending if symbol not in attempted]
@@ -285,8 +331,16 @@ class DhanSessionCoordinator:
                                else self._candle_batch_interval)
                         stop.wait(delay)
             else:
-                target=now.replace(hour=9,minute=16,second=1,microsecond=0)
                 stop.wait(max(0.2,min(1.0,(target-now).total_seconds())))
+
+    def _orb_minutes(self) -> int:
+        if self.settings_provider is None:
+            return 1
+        settings=self.settings_provider()
+        value=int(getattr(settings,"orb_minutes",1))
+        if value not in {1,2}:
+            raise ValueError("ORB window must be 1 or 2 minutes")
+        return value
 
     def _fetch_opening_candle(self, stop:threading.Event, day:date,
                               symbol:str, row:dict):
@@ -296,7 +350,8 @@ class DhanSessionCoordinator:
         payload=self.api.opening_candle(row["security_id"],day.isoformat())
         if stop.is_set():
             return None
-        return row["security_id"],extract_opening_range(payload,day,self.clock())
+        minutes=self._orb_minutes()
+        return row["security_id"],extract_opening_range(payload,day,self.clock(),minutes)
 
     def snapshot(self) -> dict:
         with self._guard:
@@ -315,7 +370,8 @@ class DhanSessionCoordinator:
         return {"state":self.feed_state,"subscribed_symbols":len(mapping),
                 "mapped_at":None if day is None else day.isoformat(),
                 "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15–15:00 IST",
-                "opening_candle_ready_after":"09:16 IST","last_tick":None if last_tick is None else last_tick.isoformat(),
+                "opening_candle_ready_after":f"09:{15 + self._orb_minutes():02d} IST",
+                "last_tick":None if last_tick is None else last_tick.isoformat(),
                 "last_tick_age_seconds":age,"stale_ticks":self.stale_ticks,
                 "callback_errors":self.callback_errors}
 

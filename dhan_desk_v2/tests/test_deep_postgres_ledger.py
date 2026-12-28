@@ -139,13 +139,14 @@ def test_schema_settings_control_and_roundtrips_are_idempotent(pg_ledger):
     session = pg_ledger.session(DAY1)
     assert session["locked"] is False and session["selection"] is None
 
-    # Live switch blocks list changes.
     pg_ledger.set_control(True)
-    with pytest.raises(ValueError, match="live switch"):
-        pg_ledger.save_selection(DAY1, selection, "digest-1")
+    pg_ledger.save_selection(DAY1, selection, "digest-1")
+    assert pg_ledger.read_control() is True
+    with pytest.raises(ValueError, match="live switch OFF"):
+        pg_ledger.update_settings({**updated, "quantity": 8})
+    assert pg_ledger.settings() == updated
     pg_ledger.set_control(False)
 
-    pg_ledger.save_selection(DAY1, selection, "digest-1")
     pg_ledger.save_selection(DAY1, selection, "digest-1")  # exact duplicate is idempotent
     with pytest.raises(ValueError, match="different list"):
         pg_ledger.save_selection(DAY1, [{"symbol": "ABC", "direction": "SHORT"}], "other")
@@ -195,45 +196,60 @@ def test_scheduled_reset_and_order_activity_guards_on_real_postgres(pg_ledger):
     assert pg_ledger.scheduled_reset_selection(DAY2, future_reset) == "SKIPPED_NEWER_SELECTION"
     assert pg_ledger.session(DAY2)["selection"] == selection
 
-    # Current-day order intent blocks selection edits even in a terminal
-    # status, and active prior-day intents block next-day edits.
     pg_ledger.unlock_selection(DAY2)
     pg_ledger.save_selection(DAY2, selection, "digest-c")
     assert pg_ledger.reserve_intent(_entry_record("entry-day2", DAY2, "ABC", "101"))
     with pytest.raises(ValueError, match="order activity"):
-        pg_ledger.save_selection(DAY2, [{"symbol": "XYZ", "direction": "SHORT"}], "digest-d")
-    with pytest.raises(ValueError, match="order activity"):
-        pg_ledger.unlock_selection(DAY2)
-    with pytest.raises(ValueError, match="order activity"):
-        pg_ledger.reset_selection(DAY2)
-    with pytest.raises(ValueError, match="order activity"):
         pg_ledger.save_mapping(DAY2, mapping, "mapping-c")
+    pg_ledger.set_control(True)
+    assert pg_ledger.reset_selection(DAY2) is True
+    assert pg_ledger.read_control() is True
+    assert pg_ledger.pending_intents(None)[0]["intent_id"] == "entry-day2"
 
-    # Active ACKNOWLEDGED prior-day intent blocks next-day selection change.
-    day3 = date(2026, 12, 22)
-    pg_ledger.update_intent("entry-day2", "ACKNOWLEDGED", {"broker_order_id": "order-1"})
-    with pytest.raises(ValueError, match="order activity"):
-        pg_ledger.save_selection(day3, selection, "digest-e")
-
-    # Terminal prior-day updates stop blocking next-day selection changes.
-    for terminal in ("FILLED", "REJECTED", "CANCELLED", "EXIT_FAILED",
-                     "BLOCKED_BEFORE_SEND", "PART_TRADED"):
-        pg_ledger.update_intent("entry-day2", terminal, {})
-        pg_ledger.save_selection(day3, selection, f"digest-{terminal}")
-        assert pg_ledger.session(day3)["selection"] == selection
-        pg_ledger.unlock_selection(day3)
-        # Reset the stored intent status before next iteration.
-        pg_ledger.update_intent("entry-day2", "ACKNOWLEDGED", {})
-
-    # Any open position anywhere blocks list/mapping changes even on a new day.
-    pg_ledger.update_intent("entry-day2", "FILLED", {})
-    pg_ledger.save_selection(day3, selection, "digest-f")
-    position = Position("pos-guard", day3, "ABC", "101", "LONG", 1,
+    position = Position("pos-guard", DAY2, "ABC", "101", "LONG", 1,
                         Decimal("100"), Decimal("105"), Decimal("95"), None)
     pg_ledger.confirm_position("entry-day2", position)
-    day4 = date(2026, 12, 23)
-    with pytest.raises(ValueError, match="order activity"):
-        pg_ledger.save_selection(day4, selection, "digest-g")
+    day3 = date(2026, 12, 22)
+    pg_ledger.save_selection(day3, selection, "digest-new-day")
+    assert pg_ledger.scheduled_reset_selection(day3, future_reset) == "RESET"
+    assert pg_ledger.session(day3)["selection"] is None
+    assert pg_ledger.open_positions(None) == [position]
+
+
+def test_local_trail_persists_across_runtime_and_ledger_restart(pg_ledger):
+    clock = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    opening = datetime(2026, 12, 18, 9, 15, tzinfo=IST)
+    prices = [100] * 5 + [101, 102, 103]
+    candles = {"timestamp": [int((opening + timedelta(minutes=i)).timestamp())
+                            for i in range(len(prices))],
+               "open": prices, "high": [p + 1 for p in prices],
+               "low": [p - 1 for p in prices], "close": prices}
+    config = DeskSettings(trailing_stop_enabled=True)
+    def create_runtime():
+        runtime = DhanExecutionRuntime(broker=object(), store=pg_ledger,
+            readiness=lambda: {}, settings=lambda: config, clock=lambda: clock[0],
+            candle_fetcher=lambda *_args, **_kwargs: candles)
+        runtime.load_session(DAY1, [], {"ABC": {"security_id": "101"}})
+        return runtime
+    runtime = create_runtime()
+    runtime.confirm_fill(intent_id="entry", position_id="local-trail",
+        session_date=DAY1, symbol="ABC", security_id="101", direction="LONG",
+        quantity=1, average_fill=Decimal("100"), opening_high=Decimal("101"),
+        opening_low=Decimal("99"))
+    clock[0] = opening + timedelta(minutes=6, seconds=3)
+    assert runtime.on_timer()[0]["stop_price"] == Decimal("100.50")
+    runtime.stop()
+    pg_ledger.engine.dispose()
+    restarted = create_runtime()
+    try:
+        assert restarted.on_timer() == []
+        clock[0] += timedelta(minutes=1)
+        assert restarted.on_timer()[0]["stop_price"] == Decimal("101.50")
+        position, = pg_ledger.open_positions(DAY1)
+        assert position.favorable_extreme == Decimal("102")
+        assert position.last_processed_candle == "2026-12-18T09:21:00+05:30"
+    finally:
+        restarted.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -691,8 +707,29 @@ def test_real_api_dashboard_settings_and_cross_day_manual_close(pg_database_url,
                  "stop_mode": "PERCENT", "stop_percent": "1.5", "eod_time": "15:15"}
         saved = client.put("/api/settings", headers=origin_headers, json=valid)
         assert saved.status_code == 200 and saved.json()["saved"] is True
-        assert client.get("/api/settings").json() == {
-            **valid, "capital_per_stock": "2500", "stop_percent": "1.5"}
+        persisted = client.get("/api/settings").json()
+        assert all(persisted[key] == value for key, value in valid.items())
+        assert persisted["orb_minutes"] == 1
+        assert persisted["trailing_candle_minutes"] == 0
+        assert persisted["fixed_stop_enabled"] is True
+        assert persisted["long_stop_percent"] == persisted["short_stop_percent"] == "1.5"
+        expanded = {**valid, "orb_minutes": 2, "trailing_candle_minutes": 3,
+            "fixed_stop_enabled": False, "opposite_orb_stop_enabled": True,
+            "long_stop_percent": "0.8", "short_stop_percent": "1.2",
+            "trailing_stop_enabled": True, "long_trail_percent": "1.2",
+            "short_trail_percent": "1.5", "trail_stage_enabled": True,
+            "long_trail_stage2_percent": "0.5", "short_trail_stage2_percent": "0.8",
+            "trail_activation_percent": "0.3", "trail_stage2_activation_percent": "1.1",
+            "trail_reference": "CLOSE", "break_even_enabled": True,
+            "break_even_percent": "1.25", "target_enabled": True, "target_percent": "2.5"}
+        assert client.put("/api/settings", headers=origin_headers, json=expanded).status_code == 200
+        expanded_saved = client.get("/api/settings").json()
+        assert all(expanded_saved[key] == value for key, value in expanded.items() if key != "stop_mode")
+        runtime_config = service.runtime_settings().validate()
+        assert runtime_config.orb_minutes == 2 and runtime_config.trailing_candle_minutes == 3
+        assert runtime_config.opposite_orb_stop_enabled and not runtime_config.fixed_stop_enabled
+        assert runtime_config.short_trail_stage2_percent == Decimal("0.8")
+        assert runtime_config.target_percent == Decimal("2.5")
         for invalid, field in (
                 ({"quantity": 0}, "quantity"),
                 ({"quantity": 100001}, "quantity"),
@@ -745,9 +782,9 @@ def test_real_api_dashboard_settings_and_cross_day_manual_close(pg_database_url,
         assert by_id["old-pos"]["session_date"] == DAY1.isoformat()
         assert by_id["old-pos"]["quantity"] == 2
 
-        # Selection edits stay blocked while any open position exists.
-        assert client.post("/api/csv/unlock", headers=origin_headers).status_code == 409
-        assert client.post("/api/csv/reset", headers=origin_headers).status_code == 409
+        assert client.post("/api/csv/unlock", headers=origin_headers).status_code == 200
+        assert client.post("/api/csv/reset", headers=origin_headers).status_code == 200
+        assert [p.position_id for p in db.open_positions(None)] == ["old-pos"]
 
         broker_calls = []
         books_holder = {"books": {"orders": [], "positions": [
@@ -804,5 +841,8 @@ def test_real_api_dashboard_settings_and_cross_day_manual_close(pg_database_url,
         assert len(trades) == 1 and trades[0]["position_id"] == "old-pos"
         assert trades[0]["realized_pnl"] == 10.0
         assert client.get("/api/state").json()["positions"] == []
-        # Once the risk is closed and all intents are terminal, unlock succeeds.
+        locked = client.post("/api/csv/lock",
+            headers={**origin_headers, "Content-Type": "text/csv"},
+            content="symbol,direction\nABC,LONG\nXYZ,SHORT\n")
+        assert locked.status_code == 200
         assert client.post("/api/csv/unlock", headers=origin_headers).status_code == 200

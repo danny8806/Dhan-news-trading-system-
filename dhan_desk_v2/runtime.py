@@ -5,17 +5,21 @@ import hashlib
 import logging
 import os
 import threading
+from time import monotonic
 from concurrent.futures import CancelledError, ThreadPoolExecutor
-from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from dataclasses import dataclass, field, fields, replace
+from datetime import date, datetime, time, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from dhan_desk_v2.domain import DeskSettings, orb_cross, quantity_for, stop_price
+from dhan_desk_v2.domain import DeskSettings, orb_cross, quantity_for
 from dhan_desk_v2.market_feed import Tick
+from dhan_desk_v2.opening_range import extract_closed_candles
 from dhan_desk_v2.dhan_api import DhanOrderRejectedError
 from dhan_desk_v2.observability import log_event
+from dhan_desk_v2.risk import (exit_reason, initial_protective_stop,
+                               percentage_target, update_from_completed_candle)
 
 IST=ZoneInfo("Asia/Kolkata")
 logger=logging.getLogger(__name__)
@@ -71,6 +75,14 @@ class Position:
     opening_high: Decimal
     opening_low: Decimal
     stop_price: Decimal | None
+    favorable_extreme: Decimal | None = None
+    trail_stage: int = 0
+    target_price: Decimal | None = None
+    initial_stop_price: Decimal | None = None
+    risk_settings: dict = field(default_factory=dict)
+    entry_bar_index: int | None = None
+    entry_at: str | None = None
+    last_processed_candle: str | None = None
 
 
 class DhanExecutionRuntime:
@@ -82,12 +94,13 @@ class DhanExecutionRuntime:
     """
     def __init__(self, *, broker, store, readiness: Callable[[],dict],
                  settings: Callable[[],DeskSettings], clock=lambda:datetime.now(IST),
-                 async_orders: bool = False):
+                 async_orders: bool = False, candle_fetcher=None):
         self.broker=broker
         self.store=store
         self.readiness=readiness
         self.settings_provider=settings
         self.clock=clock
+        self.candle_fetcher=candle_fetcher
         self._guard=threading.RLock()
         self._previous:dict[str,Decimal]={}
         self._last_tick_meta:dict[str,tuple[int,datetime]]={}
@@ -96,6 +109,11 @@ class DhanExecutionRuntime:
         self._mapping_by_id:dict[str,str]={}
         self._signals:dict[str,dict]={}
         self._positions:dict[str,Position]={}
+        self._candle_retry: dict[str, tuple[float, int]] = {}
+        self._candle_pool = (ThreadPoolExecutor(max_workers=1, thread_name_prefix="dhan-v2-trail")
+                             if async_orders and callable(candle_fetcher) else None)
+        self._candle_future = None
+        self._candle_fetch_cursor=0
         self._settings_cache:DeskSettings|None=None
         self._closed=threading.Event()
         self._worker_errors:list[str]=[]
@@ -164,6 +182,8 @@ class DhanExecutionRuntime:
             self._settings_cache=None
             self._previous.clear()
             self._last_tick_meta.clear()
+            self._candle_retry.clear()
+            self._candle_fetch_cursor=0
             self._session_date=session_date
         log_event(logger, logging.INFO, "dhan.session.loaded", stage="session_load",
                   retry_count=0, final_outcome="LOADED", signals=len(self._signals),
@@ -442,6 +462,162 @@ class DhanExecutionRuntime:
         with self._guard:
             return self._mapping_by_id.get(raw, raw)
 
+    @staticmethod
+    def _position_settings(position: Position, current: DeskSettings) -> DeskSettings:
+        """Use the fill-time settings snapshot; legacy positions use current settings."""
+        if not position.risk_settings:
+            return current
+        values = {}
+        for item in fields(DeskSettings):
+            if item.name in position.risk_settings:
+                raw = position.risk_settings[item.name]
+                if item.name in {"capital_per_stock", "stop_percent", "long_stop_percent",
+                        "short_stop_percent", "long_trail_percent", "short_trail_percent",
+                        "long_trail_stage2_percent", "short_trail_stage2_percent",
+                        "trail_activation_percent", "trail_stage2_activation_percent",
+                        "break_even_percent", "target_percent"} and raw is not None:
+                    raw = Decimal(str(raw))
+                values[item.name] = raw
+            else:
+                values[item.name] = getattr(current, item.name)
+        return DeskSettings(**values).validate()
+
+    @staticmethod
+    def _tick_size(mapping: dict | None) -> Decimal:
+        try:
+            value = Decimal(str((mapping or {}).get("tick_size", "0.05")))
+        except (InvalidOperation, TypeError, ValueError):
+            return Decimal("0.05")
+        return value if value.is_finite() and value > 0 else Decimal("0.05")
+
+    @staticmethod
+    def _parse_candle_stamp(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+        return parsed.astimezone(IST) if parsed.tzinfo else parsed.replace(tzinfo=IST)
+
+    def _process_closed_candles(self, now: datetime) -> list[dict]:
+        """Process each complete Dhan candle once; failures never advance state."""
+        if not callable(self.candle_fetcher):
+            return []
+        with self._guard:
+            try:
+                global_settings = self._settings()
+            except Exception as exc:
+                log_event(logger, logging.ERROR, "dhan.trailing", stage="settings_read",
+                          error=exc, retry_count=0, final_outcome="FETCH_SKIPPED")
+                return []
+            active = []
+            for position in self._positions.values():
+                if not position.quantity:
+                    continue
+                try:
+                    config = self._position_settings(position, global_settings)
+                except Exception as exc:
+                    log_event(logger, logging.ERROR, "dhan.trailing", symbol=position.symbol,
+                              stage="position_settings", error=exc, retry_count=0,
+                              final_outcome="ISOLATED")
+                    continue
+                if (position.session_date == now.date() and position.entry_at
+                        and now.time() < time.fromisoformat(config.eod_time)
+                        and (config.trailing_stop_enabled or config.break_even_enabled)):
+                    active.append((position, config))
+            if not active:
+                return []
+            cursor = self._candle_fetch_cursor % len(active)
+            ordered = active[cursor:] + active[:cursor]
+            selected = []
+            for offset, (position, config) in enumerate(ordered):
+                interval = config.trailing_candle_minutes or config.orb_minutes
+                step = timedelta(minutes=interval)
+                opening = datetime.combine(position.session_date, time(9, 15), IST)
+                entry = self._parse_candle_stamp(position.entry_at)
+                if entry is None:
+                    continue
+                first_start = opening + max(0, -((opening - entry) // step)) * step
+                last = self._parse_candle_stamp(position.last_processed_candle)
+                expected = last + step if last else first_start
+                if now < expected + step + timedelta(seconds=3):
+                    continue
+                retry_at, failures = self._candle_retry.get(position.position_id, (0, 0))
+                if monotonic() < retry_at:
+                    continue
+                selected.append((position, config, expected, failures))
+                self._candle_fetch_cursor = (cursor + offset + 1) % len(active)
+                if len(selected) == 5:
+                    break
+        results = []
+        for position, config, expected, failures in selected:
+            if self._closed.is_set():
+                break
+            interval = config.trailing_candle_minutes or config.orb_minutes
+            try:
+                payload = self.candle_fetcher(position.security_id,
+                    position.session_date.isoformat(), interval=1)
+                candles = extract_closed_candles(payload, position.session_date,
+                    now, interval, grace_seconds=3)
+                step = timedelta(minutes=interval)
+                by_start = {self._parse_candle_stamp(bar["start"]): bar for bar in candles}
+                while expected + step + timedelta(seconds=3) <= now:
+                    candle = by_start.get(expected)
+                    if candle is None:
+                        raise ValueError("Expected completed candle is missing or stale")
+                    with self._guard:
+                        live = self._positions.get(position.symbol)
+                        if live != position:
+                            break
+                        state = update_from_completed_candle(
+                            direction=live.direction, fill=live.average_fill,
+                            current_stop=live.stop_price,
+                            favorable_extreme=live.favorable_extreme,
+                            trail_stage=live.trail_stage,
+                            high=candle["high"], low=candle["low"], close=candle["close"],
+                            settings=config,
+                            tick_size=self._tick_size(self._mappings.get(position.symbol)))
+                        updated = replace(live, stop_price=state.stop_price,
+                            favorable_extreme=state.favorable_extreme,
+                            trail_stage=state.trail_stage,
+                            last_processed_candle=candle["start"])
+                        persist = getattr(self.store, "update_position_state", None)
+                        if callable(persist):
+                            persist(updated.position_id, updated.stop_price,
+                                updated.favorable_extreme, updated.trail_stage,
+                                updated.entry_bar_index, updated.last_processed_candle,
+                                updated.entry_at)
+                        self._positions[position.symbol] = updated
+                        position = updated
+                        expected += step
+                    log_event(logger, logging.INFO, "dhan.trailing", symbol=position.symbol,
+                        stage="closed_candle_processed", retry_count=0,
+                        final_outcome="STOP_UPDATED", stop_price=str(state.stop_price),
+                        stop_mode=" + ".join(name for name, enabled in (
+                            ("FIXED_SL", config.fixed_stop_enabled),
+                            ("OPPOSITE_ORB", config.opposite_orb_stop_enabled),
+                            ("TRAILING", config.trailing_stop_enabled),
+                            ("BREAKEVEN", config.break_even_enabled)) if enabled) or "OFF",
+                        trail_stage=state.trail_stage,
+                        candle_start=candle["start"], candle_close=str(candle["close"]))
+                    results.append({"symbol": position.symbol, "status": "UPDATED",
+                        "stop_price": state.stop_price, "trail_stage": state.trail_stage,
+                        "last_processed_candle": candle["start"]})
+                self._candle_retry.pop(position.position_id, None)
+            except Exception as exc:
+                failures += 1
+                self._candle_retry[position.position_id] = (
+                    monotonic() + min(15, 2 ** min(failures - 1, 4)), failures)
+                log_event(logger, logging.WARNING, "dhan.trailing", symbol=position.symbol,
+                          stage="candle_fetch_or_process", error=exc, retry_count=failures,
+                          final_outcome="RETRY_NEXT_TIMER",
+                          last_processed_candle=position.last_processed_candle)
+                results.append({"symbol": position.symbol, "status": "RETRY",
+                                "last_processed_candle": position.last_processed_candle,
+                                "error": type(exc).__name__})
+        return results
+
     def on_tick(self, tick:Tick) -> list[dict]:
         results=[]
         entry_candidate=None
@@ -512,9 +688,17 @@ class DhanExecutionRuntime:
                 orb=self._ranges.get(symbol)
                 settings=self._settings()
                 position=self._positions.get(symbol)
+                market_at = getattr(tick, "exchange_time", None)
+                if not isinstance(market_at, datetime):
+                    market_at = now
+                market_at = market_at.astimezone(IST) if market_at.tzinfo else market_at.replace(tzinfo=timezone.utc).astimezone(IST)
                 has_open_position=bool(position and position.quantity)
-                if (signal and orb and not has_open_position and previous is not None
-                        and ENTRY_WINDOW_START<=now.time()<ENTRY_WINDOW_END):
+                active_settings = settings
+                entry_start = (datetime.combine(market_at.date(), time(9, 15), IST)
+                               + timedelta(minutes=settings.orb_minutes)).time()
+                if (signal and orb and int(orb.get("minutes", 1)) == settings.orb_minutes
+                        and not has_open_position and previous is not None
+                        and entry_start<=market_at.time()<ENTRY_WINDOW_END):
                     direction=orb_cross(previous=previous,current=current,
                         high=Decimal(str(orb["high"])),low=Decimal(str(orb["low"])),
                         signal_direction=signal["direction"],trigger_mode=settings.trigger_mode)
@@ -529,11 +713,14 @@ class DhanExecutionRuntime:
                         continue
                     should_exit=False
                     reason=""
-                    if pos.stop_price is not None:
-                        stop=Decimal(str(pos.stop_price))
-                        should_exit=(current<=stop if pos.direction=="LONG" else current>=stop)
-                        reason="STOP_LOSS"
-                    if now.time()>=time.fromisoformat(settings.eod_time):
+                    position_settings = self._position_settings(pos, active_settings)
+                    pos = self._positions.get(symbol, pos)
+                    triggered = exit_reason(direction=pos.direction, price=current,
+                        stop=pos.stop_price, target=pos.target_price)
+                    if triggered:
+                        should_exit=True
+                        reason=triggered
+                    if market_at.time()>=time.fromisoformat(position_settings.eod_time):
                         should_exit=True
                         reason="EOD"
                     if should_exit:
@@ -571,13 +758,12 @@ class DhanExecutionRuntime:
         return results
 
     def on_timer(self) -> list[dict]:
-        """Run scheduled exits even when no market ticks arrive at EOD."""
+        """Run completed-candle risk updates and scheduled exits without tick dependency."""
         now=self.clock().astimezone(IST)
         try:
             with self._guard:
-                if now.time()<time.fromisoformat(self._settings().eod_time):
-                    return []
                 positions=list(self._positions.values())
+                default_settings = self._settings() if positions else None
         except Exception as exc:
             log_event(logger, logging.ERROR, "dhan.timer", stage="eod_timer",
                       error=exc, retry_count=0, final_outcome="ISOLATED")
@@ -587,6 +773,9 @@ class DhanExecutionRuntime:
             if not pos.quantity:
                 continue
             try:
+                position_settings = self._position_settings(pos, default_settings)
+                if now.time() < time.fromisoformat(position_settings.eod_time):
+                    continue
                 result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
                     security_id=pos.security_id,direction="SHORT" if pos.direction=="LONG" else "LONG",
                     quantity=pos.quantity,position_id=pos.position_id,reason="EOD")
@@ -598,6 +787,13 @@ class DhanExecutionRuntime:
                           final_outcome="ISOLATED", reason="EOD")
                 results.append({"status":"ERROR","symbol":pos.symbol,"reason":"EOD",
                                 "error":type(exc).__name__})
+        if self._candle_pool is None:
+            results.extend(self._process_closed_candles(now))
+        else:
+            with self._guard:
+                if not self._closed.is_set() and (
+                        self._candle_future is None or self._candle_future.done()):
+                    self._candle_future = self._candle_pool.submit(self._process_closed_candles, now)
         return results
 
     def manual_close(self, position_id: str, fallback: dict | None = None) -> dict:
@@ -640,6 +836,16 @@ class DhanExecutionRuntime:
                      symbol:str, security_id:str, direction:str, quantity:int,
                      average_fill:Decimal, opening_high:Decimal, opening_low:Decimal,
                      intent_status:str = "FILLED", intent_detail:dict | None = None) -> Position:
+        with self._guard:
+            return self._confirm_fill(intent_id=intent_id, position_id=position_id,
+                session_date=session_date, symbol=symbol, security_id=security_id,
+                direction=direction, quantity=quantity, average_fill=average_fill,
+                opening_high=opening_high, opening_low=opening_low,
+                intent_status=intent_status, intent_detail=intent_detail)
+
+    def _confirm_fill(self, *, intent_id, position_id, session_date, symbol,
+                      security_id, direction, quantity, average_fill, opening_high,
+                      opening_low, intent_status, intent_detail) -> Position:
         def positive_finite(value) -> Decimal | None:
             try:
                 parsed = (value if isinstance(value, Decimal)
@@ -655,23 +861,58 @@ class DhanExecutionRuntime:
                 or quantity <= 0 or direction not in {"LONG", "SHORT"}
                 or fill is None or high is None or low is None or high <= low):
             raise ValueError("Only broker-confirmed positive fills can create a position")
-        settings=self._settings()
-        stop=stop_price(direction=direction,fill=fill,mode=settings.stop_mode,
-            percent=settings.stop_percent,orb_high=high,orb_low=low)
+        previous = self._positions.get(symbol)
+        if previous is not None and previous.position_id != position_id:
+            previous = None
+        settings = (self._position_settings(previous, self._settings())
+                    if previous is not None else self._settings())
+        mapping = self._mappings.get(symbol, {})
+        tick_size = self._tick_size(mapping)
+        fixed_enabled = (settings.fixed_stop_enabled if settings.fixed_stop_enabled is not None
+                         else settings.stop_mode == "PERCENT")
+        orb_enabled = (settings.opposite_orb_stop_enabled if settings.opposite_orb_stop_enabled is not None
+                       else settings.stop_mode == "ORB_HIGH_LOW")
+        stop = initial_protective_stop(direction=direction, fill=fill,
+            opening_high=high, opening_low=low, settings=settings, tick_size=tick_size)
+        target = (percentage_target(direction=direction, fill=fill,
+                   percent=settings.target_percent, tick_size=tick_size)
+                  if settings.target_enabled else None)
+        snapshot = {}
+        for item in fields(DeskSettings):
+            value = getattr(settings, item.name)
+            snapshot[item.name] = str(value) if isinstance(value, Decimal) else value
+        snapshot["fixed_stop_enabled"] = fixed_enabled
+        snapshot["opposite_orb_stop_enabled"] = orb_enabled
+        now = self.clock().astimezone(IST)
+        entry_index = max(0, int((now.hour * 60 + now.minute - 9 * 60 - 15)))
         position=Position(position_id,session_date,symbol,security_id,direction,quantity,
-            fill,high,low,stop)
+            fill,high,low,stop,fill if settings.trailing_stop_enabled else None,
+            int(settings.trailing_stop_enabled and settings.trail_activation_percent == 0),
+            target,stop,snapshot,entry_index,
+            now.isoformat(),None)
+        if previous is not None:
+            stops = [price for price in (stop, previous.stop_price) if price is not None]
+            tighter = max if direction == "LONG" else min
+            position = replace(position, stop_price=tighter(stops) if stops else None,
+                favorable_extreme=previous.favorable_extreme,
+                trail_stage=previous.trail_stage, entry_at=previous.entry_at,
+                entry_bar_index=previous.entry_bar_index,
+                last_processed_candle=previous.last_processed_candle,
+                initial_stop_price=previous.initial_stop_price)
         self.store.confirm_position(intent_id,position)
         if intent_status != "FILLED":
             self.store.update_intent(intent_id, intent_status,
                 {"filled_quantity": quantity, **(intent_detail or {})})
-        with self._guard:
-            self._positions[symbol]=position
+        self._positions[symbol]=position
         log_event(logger, logging.INFO, "dhan.position", symbol=symbol,
                   stage="fill_confirm", retry_count=0,
                   final_outcome=intent_status, quantity=quantity)
         return position
 
     def stop(self) -> None:
-        self._closed.set()
+        with self._guard:
+            self._closed.set()
+        if self._candle_pool is not None:
+            self._candle_pool.shutdown(wait=True, cancel_futures=True)
         if self._order_pool is not None:
             self._order_pool.shutdown(wait=True, cancel_futures=False)

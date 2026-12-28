@@ -97,7 +97,7 @@ def scheduled_reset_target(now: datetime):
     # point back at the previous session, which must not be reset again.
     if (day_time(7, 0) <= now.time() < day_time(9, 15)
             and is_regular_session(now.date())):
-        target = current_day()
+        target = now.date()
         return target, datetime.combine(target, day_time(7, 0), IST), "MORNING_FALLBACK"
     return None
 
@@ -222,11 +222,13 @@ def ensure_runtime_components() -> bool:
         return False
     if execution_runtime is None:
         execution_runtime = DhanExecutionRuntime(broker=dhan, store=ledger,
-            readiness=runtime_readiness, settings=runtime_settings, async_orders=True)
+            readiness=runtime_readiness, settings=runtime_settings, async_orders=True,
+            candle_fetcher=dhan.intraday_candles)
     if session_coordinator is None:
         session_coordinator = DhanSessionCoordinator(api=dhan, ledger=ledger,
             on_tick_callback=_runtime_tick,
-            on_opening_range_callback=_runtime_opening_range)
+            on_opening_range_callback=_runtime_opening_range,
+            settings_provider=runtime_settings)
     if order_update_supervisor is None:
         supervisor = OrderUpdateSupervisor(
             dhan.client_id, dhan.feed_token, _on_order_update, _on_order_update_state)
@@ -357,16 +359,39 @@ def auto_login_worker() -> None:
 
 
 def runtime_settings() -> DeskSettings:
-    if ledger is None:
+    read_settings = getattr(ledger, "settings", None)
+    if not callable(read_settings):
         return DeskSettings()
-    saved = ledger.settings()
+    saved = read_settings()
+    optional_decimal = lambda key: (None if saved.get(key) in (None, "")
+                                    else Decimal(str(saved[key])))
     return DeskSettings(size_mode=str(saved.get("size_mode", "QUANTITY")),
         quantity=int(saved.get("quantity", 2)),
         capital_per_stock=Decimal(str(saved.get("capital_per_stock", "100000"))),
         trigger_mode=str(saved.get("trigger_mode", "SIGNAL_DIRECTION")),
         stop_mode=str(saved.get("stop_mode", "OFF")),
         stop_percent=Decimal(str(saved.get("stop_percent", "1"))),
-        eod_time=str(saved.get("eod_time", "15:00")))
+        eod_time=str(saved.get("eod_time", "15:00")),
+        orb_minutes=int(saved.get("orb_minutes", 1)),
+        trailing_candle_minutes=int(saved.get("trailing_candle_minutes", 0) or 0),
+        fixed_stop_enabled=saved.get("fixed_stop_enabled"),
+        opposite_orb_stop_enabled=saved.get("opposite_orb_stop_enabled"),
+        long_stop_percent=optional_decimal("long_stop_percent"),
+        short_stop_percent=optional_decimal("short_stop_percent"),
+        trailing_stop_enabled=bool(saved.get("trailing_stop_enabled", False)),
+        long_trail_percent=Decimal(str(saved.get("long_trail_percent", "1"))),
+        short_trail_percent=Decimal(str(saved.get("short_trail_percent", "1"))),
+        trail_stage_enabled=bool(saved.get("trail_stage_enabled", True)),
+        long_trail_stage2_percent=Decimal(str(saved.get("long_trail_stage2_percent", "0.5"))),
+        short_trail_stage2_percent=Decimal(str(saved.get("short_trail_stage2_percent", "0.5"))),
+        trail_activation_percent=Decimal(str(saved.get("trail_activation_percent", "0"))),
+        trail_stage2_activation_percent=Decimal(str(saved.get("trail_stage2_activation_percent", "1"))),
+        trail_reference=str(saved.get("trail_reference", "CLOSE")),
+        break_even_enabled=bool(saved.get("break_even_enabled", False)),
+        break_even_percent=Decimal(str(saved.get("break_even_percent", "1"))),
+        target_enabled=bool(saved.get("target_enabled", False)),
+        target_percent=Decimal(str(saved.get("target_percent", "1"))),
+        same_candle_rule=str(saved.get("same_candle_rule", "STOP_FIRST")))
 
 
 def runtime_readiness() -> dict:
@@ -399,7 +424,14 @@ def runtime_readiness() -> dict:
         feed_snapshot = {}
     feed_age = feed_snapshot.get("last_tick_age_seconds")
     now_minutes = datetime.now(IST).hour * 60 + datetime.now(IST).minute
-    in_entry_window = 9 * 60 + 16 <= now_minutes < 9 * 60 + 30
+    try:
+        orb_minutes = runtime_settings().validate().orb_minutes
+    except Exception as exc:
+        log_event(logger, logging.WARNING, "dhan.settings", stage="runtime_settings_read",
+                  error=exc, retry_count=0, final_outcome="ENTRIES_UNREADY")
+        orb_minutes = None
+    in_entry_window = (orb_minutes is not None
+                       and 9 * 60 + 15 + orb_minutes <= now_minutes < 9 * 60 + 30)
     feed_ok = bool(session_coordinator and session_coordinator.feed_state == "CONNECTED" and
                    (not in_entry_window or (feed_age is not None and feed_age <= 90)))
     order_message_age = None
@@ -419,6 +451,11 @@ def runtime_readiness() -> dict:
             id_counts[security_id] = id_counts.get(security_id, 0) + 1
     ranges_by_symbol = {str(symbol).upper(): row
                         for symbol, row in (ranges or {}).items()}
+    def range_matches(value) -> bool:
+        try:
+            return int((value or {}).get("minutes", 1)) == orb_minutes
+        except (AttributeError, TypeError, ValueError):
+            return False
     symbol_readiness: dict[str, dict[str, bool]] = {}
     for symbol in selected_symbols:
         row = mapping_by_symbol.get(symbol)
@@ -429,7 +466,8 @@ def runtime_readiness() -> dict:
             "dhan_authenticated": dhan_ok,
             "ledger_healthy": ledger_ok,
             "mapping_fresh": mapping_ok,
-            "opening_candle_complete": bool(mapping_ok and symbol in ranges_by_symbol),
+            "opening_candle_complete": bool(mapping_ok and symbol in ranges_by_symbol
+                                             and range_matches(ranges_by_symbol[symbol])),
             "market_feed_fresh": feed_ok,
             "market_window": in_entry_window,
             "live_switch": live_switch,
@@ -438,8 +476,8 @@ def runtime_readiness() -> dict:
         "dhan_authenticated": dhan_ok,
         "ledger_healthy": ledger_ok,
         "mapping_fresh": bool(current.get("locked") and mapping_complete),
-        "opening_candle_complete": bool(mapping_complete and
-                                         all(symbol in ranges for symbol in mapping)),
+        "opening_candle_complete": bool(mapping_complete and all(
+            symbol in ranges and range_matches(ranges[symbol]) for symbol in mapping)),
         "market_feed_fresh": feed_ok,
         "market_window": in_entry_window,
         "order_update_connected": order_update_state == "CONNECTED",
@@ -1003,6 +1041,26 @@ class SettingsBody(BaseModel):
     stop_mode: str = "OFF"
     stop_percent: Decimal = Decimal("1")
     eod_time: str = "15:00"
+    orb_minutes: int | None = None
+    trailing_candle_minutes: int | None = None
+    fixed_stop_enabled: bool | None = None
+    opposite_orb_stop_enabled: bool | None = None
+    long_stop_percent: Decimal | None = None
+    short_stop_percent: Decimal | None = None
+    trailing_stop_enabled: bool | None = None
+    long_trail_percent: Decimal | None = None
+    short_trail_percent: Decimal | None = None
+    trail_stage_enabled: bool | None = None
+    long_trail_stage2_percent: Decimal | None = None
+    short_trail_stage2_percent: Decimal | None = None
+    trail_activation_percent: Decimal | None = None
+    trail_stage2_activation_percent: Decimal | None = None
+    trail_reference: str | None = None
+    break_even_enabled: bool | None = None
+    break_even_percent: Decimal | None = None
+    target_enabled: bool | None = None
+    target_percent: Decimal | None = None
+    same_candle_rule: str = "STOP_FIRST"
 
 
 def _configured_tick_stale_seconds() -> float:
@@ -1133,6 +1191,19 @@ def _positions_payload(db, day: date, ticks: dict[str, dict], now: datetime) -> 
             pnl_percent = float((((mark_d - entry_d) / entry_d) * Decimal("100") * sign)
                                 .quantize(Decimal("0.01")))
         age = tick.get("age_seconds")
+        risk_settings = item.get("risk_settings")
+        if not isinstance(risk_settings, dict):
+            risk_settings = {}
+        modes = []
+        if risk_settings.get("fixed_stop_enabled"):
+            modes.append("FIXED SL")
+        if risk_settings.get("opposite_orb_stop_enabled"):
+            modes.append("OPPOSITE ORB")
+        if risk_settings.get("trailing_stop_enabled"):
+            modes.append("TRAILING")
+        if risk_settings.get("break_even_enabled"):
+            modes.append("BREAKEVEN")
+        stop_mode = " + ".join(modes) if modes else "OFF"
         item.update({
             "mark_price": mark,
             "unrealized_pnl": pnl,
@@ -1141,6 +1212,7 @@ def _positions_payload(db, day: date, ticks: dict[str, dict], now: datetime) -> 
             "tick_age_seconds": age,
             "mark_stale": bool(mark is not None and
                                (age is None or age > stale_limit)),
+            "active_stop_mode": stop_mode,
         })
         exit_intent = None
         if callable(exit_getter):
@@ -1231,7 +1303,8 @@ def _metrics_payload(db, day: date, positions: list[dict]) -> dict:
 
 
 def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
-                      positions: list[dict], ranges: dict, now: datetime):
+                      positions: list[dict], ranges: dict, now: datetime,
+                      orb_minutes: int = 1):
     raw_selection = current.get("selection")
     selection = [row for row in raw_selection if isinstance(row, dict)] \
         if isinstance(raw_selection, list) else []
@@ -1258,7 +1331,12 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
         range_row = raw_range if isinstance(raw_range, dict) else None
         high = _safe_float(range_row.get("high")) if range_row else None
         low = _safe_float(range_row.get("low")) if range_row else None
-        range_valid = bool(mapped and range_row is not None and high is not None and low is not None)
+        try:
+            duration_matches = int(range_row.get("minutes", 1)) == orb_minutes
+        except (AttributeError, TypeError, ValueError):
+            duration_matches = False
+        range_valid = bool(mapped and range_row is not None and high is not None
+                           and low is not None and duration_matches)
         if range_valid:
             ranges_ready += 1
         tick = ticks.get(symbol) if isinstance(ticks.get(symbol), dict) else {}
@@ -1279,6 +1357,7 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
             "exchange_segment": map_row.get("exchange_segment"),
             "instrument": map_row.get("instrument"),
             "opening_high": high, "opening_low": low,
+            "orb_minutes": orb_minutes if range_valid else None,
             "opening_candle_ready": range_valid,
             "opening_candle_state": candle_state,
         })
@@ -1300,6 +1379,7 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
             "symbol": symbol, "direction": direction,
             "security_id": security_id or None,
             "opening_high": high, "opening_low": low,
+            "orb_minutes": orb_minutes if range_valid else None,
             "opening_candle_ready": range_valid,
             "last_price": last_price, "tick_age_seconds": tick_age,
             "position_id": open_position.get("position_id") if open_position else None,
@@ -1316,9 +1396,12 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
     }
     orb_monitor = {
         "entry_window": in_window,
-        "entry_window_start": "09:16",
+        "entry_window_start": (datetime.combine(now.date(), day_time(9, 15), IST)
+                                + timedelta(minutes=orb_minutes)).strftime("%H:%M"),
         "entry_window_end": "09:30",
-        "opening_candle_ready_after": "09:16",
+        "opening_candle_ready_after": (datetime.combine(now.date(), day_time(9, 15), IST)
+                                        + timedelta(minutes=orb_minutes)).strftime("%H:%M"),
+        "orb_minutes": orb_minutes,
         "symbols": orb_rows,
     }
     return mapping_monitor, orb_monitor
@@ -1348,7 +1431,7 @@ def ready():
     except Exception:
         live_switch = False
     aggregate_checks = {key: value for key, value in checks.items()
-                       if key != "symbol_readiness"}
+                       if key not in {"symbol_readiness", "order_update_message_age_seconds"}}
     return {"ready": all(value is True for value in aggregate_checks.values()),
             "checks": checks, "live_switch": live_switch}
 
@@ -1440,7 +1523,8 @@ def state():
     raw_ranges = _state_call(db, "opening_ranges", day, default={})
     ranges = raw_ranges if isinstance(raw_ranges, dict) else {}
     mapping_monitor, orb_monitor = _monitor_payloads(
-        current, readiness, ticks, positions, ranges, now)
+        current, readiness, ticks, positions, ranges, now,
+        orb_minutes=int(db.settings().get("orb_minutes", 1)))
     orders = _state_call(db, "recent_orders", day, default=[])
     trades = _state_call(db, "recent_trades", day, default=[])
     fills = _state_call(db, "recent_fills", day, default=[])
@@ -1456,7 +1540,7 @@ def state():
             "mapping_ready": _mapping_complete(current.get("selection"), current.get("mapping")),
             "market_feed": {**({"state":"NOT_CONFIGURED"} if session_coordinator is None else session_coordinator.snapshot()),
                             "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15–15:00 IST",
-                            "opening_range_after":"09:16 IST"},
+                            "opening_range_after":f"09:{15 + int(db.settings().get('orb_minutes', 1)):02d} IST"},
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
             "readiness": readiness,
             "entry_ready": _entry_ready(readiness),
@@ -1507,7 +1591,8 @@ async def lock_csv(request: Request):
         mapping, mapping_errors = instrument_master.resolve_partial(
             {x["symbol"] for x in selection}, load_universe())
         payload={symbol:{"symbol":row.symbol,"security_id":row.security_id,
-                         "exchange_segment":row.exchange_segment,"instrument":row.instrument}
+                         "exchange_segment":row.exchange_segment,"instrument":row.instrument,
+                         "tick_size":str(row.tick_size)}
                  for symbol,row in mapping.items()}
         mapping_digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         db.save_mapping(current_day(),payload,mapping_digest)
@@ -1580,7 +1665,8 @@ def refresh_mapping():
         mapping, mapping_errors = instrument_master.resolve_partial(
             {x["symbol"] for x in current["selection"]}, load_universe())
         payload={symbol:{"symbol":row.symbol,"security_id":row.security_id,
-                         "exchange_segment":row.exchange_segment,"instrument":row.instrument}
+                         "exchange_segment":row.exchange_segment,"instrument":row.instrument,
+                         "tick_size":str(row.tick_size)}
                  for symbol,row in mapping.items()}
         digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
         db.save_mapping(current_day(),payload,digest)
@@ -1615,20 +1701,100 @@ def put_settings(body: SettingsBody):
     db = _ledger()
     if db.read_control():
         raise HTTPException(409, "Turn the live switch OFF before changing settings")
+    previous_settings = db.settings()
+    prior = lambda key, default: previous_settings.get(key, default)
+    orb_minutes = int(body.orb_minutes if body.orb_minutes is not None
+                      else prior("orb_minutes", 1))
+    trailing_minutes = (body.trailing_candle_minutes if body.trailing_candle_minutes is not None
+                        else prior("trailing_candle_minutes", 0))
+    fixed_enabled = (body.fixed_stop_enabled if body.fixed_stop_enabled is not None
+                     else body.stop_mode == "PERCENT")
+    orb_enabled = (body.opposite_orb_stop_enabled if body.opposite_orb_stop_enabled is not None
+                   else body.stop_mode == "ORB_HIGH_LOW")
+    long_stop = (body.long_stop_percent if body.long_stop_percent is not None else
+                 Decimal(str(prior("long_stop_percent", body.stop_percent))))
+    short_stop = (body.short_stop_percent if body.short_stop_percent is not None else
+                  Decimal(str(prior("short_stop_percent", body.stop_percent))))
+    trailing_enabled = (body.trailing_stop_enabled if body.trailing_stop_enabled is not None
+                        else bool(prior("trailing_stop_enabled", False)))
+    trail_stage_enabled = (body.trail_stage_enabled if body.trail_stage_enabled is not None
+                           else bool(prior("trail_stage_enabled", True)))
+    break_even_enabled = (body.break_even_enabled if body.break_even_enabled is not None
+                          else bool(prior("break_even_enabled", False)))
+    target_enabled = (body.target_enabled if body.target_enabled is not None
+                      else bool(prior("target_enabled", False)))
+    trail_reference = str(body.trail_reference if body.trail_reference is not None
+                          else prior("trail_reference", "CLOSE"))
+    long_trail = body.long_trail_percent if body.long_trail_percent is not None else Decimal(str(prior("long_trail_percent", "1")))
+    short_trail = body.short_trail_percent if body.short_trail_percent is not None else Decimal(str(prior("short_trail_percent", "1")))
+    long_stage2 = body.long_trail_stage2_percent if body.long_trail_stage2_percent is not None else Decimal(str(prior("long_trail_stage2_percent", "0.5")))
+    short_stage2 = body.short_trail_stage2_percent if body.short_trail_stage2_percent is not None else Decimal(str(prior("short_trail_stage2_percent", "0.5")))
+    trail_activation = body.trail_activation_percent if body.trail_activation_percent is not None else Decimal(str(prior("trail_activation_percent", "0")))
+    stage2_activation = body.trail_stage2_activation_percent if body.trail_stage2_activation_percent is not None else Decimal(str(prior("trail_stage2_activation_percent", "1")))
+    break_even_percent = body.break_even_percent if body.break_even_percent is not None else Decimal(str(prior("break_even_percent", "1")))
+    target_percent = body.target_percent if body.target_percent is not None else Decimal(str(prior("target_percent", "1")))
     try:
         policy = DeskSettings(size_mode=body.size_mode, quantity=body.quantity,
             capital_per_stock=body.capital_per_stock, trigger_mode=body.trigger_mode,
             stop_mode=body.stop_mode, stop_percent=body.stop_percent,
-            eod_time=body.eod_time).validate()
+            eod_time=body.eod_time, orb_minutes=orb_minutes,
+            trailing_candle_minutes=trailing_minutes,
+            fixed_stop_enabled=fixed_enabled, opposite_orb_stop_enabled=orb_enabled,
+            long_stop_percent=long_stop, short_stop_percent=short_stop,
+            trailing_stop_enabled=trailing_enabled,
+            long_trail_percent=long_trail,
+            short_trail_percent=short_trail,
+            trail_stage_enabled=trail_stage_enabled,
+            long_trail_stage2_percent=long_stage2,
+            short_trail_stage2_percent=short_stage2,
+            trail_activation_percent=trail_activation,
+            trail_stage2_activation_percent=stage2_activation,
+            trail_reference=trail_reference,
+            break_even_enabled=break_even_enabled,
+            break_even_percent=break_even_percent,
+            target_enabled=target_enabled, target_percent=target_percent,
+            same_candle_rule=body.same_candle_rule).validate()
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
+    legacy_stop_mode = ("PERCENT" if fixed_enabled else
+                        "ORB_HIGH_LOW" if orb_enabled else "OFF")
     saved = {"size_mode": policy.size_mode, "quantity": policy.quantity,
              "capital_per_stock": str(policy.capital_per_stock), "trigger_mode": policy.trigger_mode,
-             "stop_mode": policy.stop_mode, "stop_percent": str(policy.stop_percent),
-             "eod_time": policy.eod_time}
-    db.update_settings(saved)
+             "stop_mode": legacy_stop_mode, "stop_percent": str(policy.stop_percent),
+             "eod_time": policy.eod_time, "orb_minutes": policy.orb_minutes,
+             "trailing_candle_minutes": policy.trailing_candle_minutes,
+             "fixed_stop_enabled": fixed_enabled,
+             "opposite_orb_stop_enabled": orb_enabled,
+             "long_stop_percent": str(long_stop), "short_stop_percent": str(short_stop),
+             "trailing_stop_enabled": policy.trailing_stop_enabled,
+             "long_trail_percent": str(policy.long_trail_percent),
+             "short_trail_percent": str(policy.short_trail_percent),
+             "trail_stage_enabled": policy.trail_stage_enabled,
+             "long_trail_stage2_percent": str(policy.long_trail_stage2_percent),
+             "short_trail_stage2_percent": str(policy.short_trail_stage2_percent),
+             "trail_activation_percent": str(policy.trail_activation_percent),
+             "trail_stage2_activation_percent": str(policy.trail_stage2_activation_percent),
+             "trail_reference": policy.trail_reference,
+             "break_even_enabled": policy.break_even_enabled,
+             "break_even_percent": str(policy.break_even_percent),
+             "target_enabled": policy.target_enabled,
+             "target_percent": str(policy.target_percent),
+             "same_candle_rule": policy.same_candle_rule}
+    try:
+        db.update_settings(saved)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
     if execution_runtime:
         execution_runtime.invalidate_settings_cache()
+    previous_orb = int(previous_settings.get("orb_minutes", 1))
+    if session_coordinator is not None and previous_orb != policy.orb_minutes:
+        current = db.session(current_day())
+        if current.get("locked") and current.get("mapping"):
+            try:
+                session_coordinator.refresh_opening_ranges()
+            except Exception as exc:
+                log_event(logger, logging.WARNING, "dhan.settings", stage="orb_refresh",
+                          error=exc, retry_count=0, final_outcome="REFRESH_RETRY_REQUIRED")
     return {"saved": True, "settings": saved}
 
 

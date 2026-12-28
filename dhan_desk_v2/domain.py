@@ -8,7 +8,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 
 SYMBOL = re.compile(r"[A-Z0-9&_-]{1,30}\Z")
 # Dhan's NSE_EQ ticker socket accepts at most 500 instruments per connection.
@@ -57,6 +57,26 @@ class DeskSettings:
     stop_mode: str = "OFF"
     stop_percent: Decimal = Decimal("1")
     eod_time: str = "15:00"
+    orb_minutes: int = 1
+    trailing_candle_minutes: int = 0
+    fixed_stop_enabled: bool | None = None
+    opposite_orb_stop_enabled: bool | None = None
+    long_stop_percent: Decimal | None = None
+    short_stop_percent: Decimal | None = None
+    trailing_stop_enabled: bool = False
+    long_trail_percent: Decimal = Decimal("1")
+    short_trail_percent: Decimal = Decimal("1")
+    trail_stage_enabled: bool = True
+    long_trail_stage2_percent: Decimal = Decimal("0.5")
+    short_trail_stage2_percent: Decimal = Decimal("0.5")
+    trail_activation_percent: Decimal = Decimal("0")
+    trail_stage2_activation_percent: Decimal = Decimal("1")
+    trail_reference: str = "CLOSE"
+    break_even_enabled: bool = False
+    break_even_percent: Decimal = Decimal("1")
+    target_enabled: bool = False
+    target_percent: Decimal = Decimal("1")
+    same_candle_rule: str = "STOP_FIRST"
 
     def validate(self) -> "DeskSettings":
         if self.size_mode not in {"QUANTITY", "CAPITAL"}:
@@ -76,6 +96,44 @@ class DeskSettings:
         # the exit path is broker/API driven and must not depend on a tick.
         if not re.fullmatch(r"(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:[0-2][0-9]|15:30)", self.eod_time):
             raise ValueError("eod_time must be between 09:17 and 15:30 IST")
+        if self.orb_minutes not in {1, 2}:
+            raise ValueError("orb_minutes must be 1 or 2")
+        if self.trailing_candle_minutes not in {0, 1, 2, 3, 5}:
+            raise ValueError("trailing_candle_minutes must be 0 (same as ORB), 1, 2, 3, or 5")
+        fixed = self.fixed_stop_enabled
+        orb = self.opposite_orb_stop_enabled
+        if fixed is None:
+            fixed = self.stop_mode == "PERCENT"
+        if orb is None:
+            orb = self.stop_mode == "ORB_HIGH_LOW"
+        if not isinstance(fixed, bool) or not isinstance(orb, bool):
+            raise ValueError("stop enable settings must be booleans")
+        if not isinstance(self.trailing_stop_enabled, bool) or not isinstance(self.trail_stage_enabled, bool):
+            raise ValueError("trailing settings must be booleans")
+        if not isinstance(self.break_even_enabled, bool) or not isinstance(self.target_enabled, bool):
+            raise ValueError("break-even and target settings must be booleans")
+        if self.trail_reference != "CLOSE":
+            raise ValueError("trailing stops must use completed candle closes")
+        if self.same_candle_rule != "STOP_FIRST":
+            raise ValueError("same_candle_rule must be STOP_FIRST")
+        for key in ("long_stop_percent", "short_stop_percent"):
+            value = getattr(self, key)
+            if value is not None and (not value.is_finite() or not Decimal("0.1") <= value <= Decimal("20")):
+                raise ValueError(f"{key} must be between 0.1 and 20")
+        if (not self.trail_activation_percent.is_finite()
+                or not Decimal("0") <= self.trail_activation_percent <= Decimal("20")):
+            raise ValueError("trail_activation_percent must be between 0 and 20")
+        for key in ("long_trail_percent", "short_trail_percent",
+                    "long_trail_stage2_percent", "short_trail_stage2_percent",
+                    "trail_stage2_activation_percent", "break_even_percent",
+                    "target_percent"):
+            value = getattr(self, key)
+            if not value.is_finite() or not Decimal("0.1") <= value <= Decimal("20"):
+                raise ValueError(f"{key} must be between 0.1 and 20")
+        if self.trailing_stop_enabled and self.trail_stage_enabled:
+            if (self.long_trail_stage2_percent > self.long_trail_percent
+                    or self.short_trail_stage2_percent > self.short_trail_percent):
+                raise ValueError("stage 2 trail distance must be no wider than stage 1")
         return self
 
 
@@ -103,7 +161,8 @@ def orb_cross(*, previous: Decimal, current: Decimal, high: Decimal, low: Decima
 
 
 def stop_price(*, direction: str, fill: Decimal, mode: str, percent: Decimal,
-               orb_high: Decimal, orb_low: Decimal) -> Decimal | None:
+               orb_high: Decimal, orb_low: Decimal,
+               tick_size: Decimal = Decimal("0.05")) -> Decimal | None:
     if mode == "OFF":
         return None
     if fill <= 0 or direction not in {"LONG", "SHORT"}:
@@ -117,7 +176,25 @@ def stop_price(*, direction: str, fill: Decimal, mode: str, percent: Decimal,
         value = fill * (Decimal(1) - ratio if direction == "LONG" else Decimal(1) + ratio)
     else:
         raise ValueError("unsupported stop mode")
-    return value.quantize(Decimal("0.01"))
+    if not tick_size.is_finite() or tick_size <= 0:
+        raise ValueError("tick_size must be positive")
+    rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
+    return (value / tick_size).to_integral_value(rounding=rounding) * tick_size
+
+
+def protective_price(*, direction: str, fill: Decimal, percent: Decimal,
+                     tick_size: Decimal) -> Decimal:
+    """Build a fixed stop, rounded toward the market so risk is not widened."""
+    if direction not in {"LONG", "SHORT"} or not fill.is_finite() or fill <= 0:
+        raise ValueError("valid filled position required")
+    if not percent.is_finite() or not Decimal("0.1") <= percent <= Decimal("20"):
+        raise ValueError("invalid stop percentage")
+    if not tick_size.is_finite() or tick_size <= 0:
+        raise ValueError("tick_size must be positive")
+    ratio = percent / Decimal(100)
+    raw = fill * (Decimal(1) - ratio if direction == "LONG" else Decimal(1) + ratio)
+    rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
+    return (raw / tick_size).to_integral_value(rounding=rounding) * tick_size
 
 
 def quantity_for(price: Decimal, settings: DeskSettings) -> int:

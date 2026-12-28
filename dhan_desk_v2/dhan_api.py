@@ -65,7 +65,7 @@ class DhanApi:
 
     @staticmethod
     def _request_bucket(path: str) -> str:
-        if path == "/orders":
+        if path == "/orders" or path.startswith("/orders/"):
             return "orders"
         if path in {"/charts/intraday", "/marketfeed/ltp"}:
             return "data"
@@ -149,7 +149,8 @@ class DhanApi:
         # GET /orders is the read-only order book; only POST /orders places
         # an order. Treating the GET as a write would block its safe transport
         # retry and misclassify rate-limit/rejection outcomes.
-        is_order_write = method.upper() == "POST" and path == "/orders"
+        is_order_write = (path == "/orders" and method.upper() == "POST") or (
+            path.startswith("/orders/") and method.upper() in {"PUT", "DELETE"})
         # GETs and broker-read POSTs are safe to retry once. Order writes are
         # intentionally excluded: an uncertain order must be reconciled, never
         # duplicated by a transport retry.
@@ -223,9 +224,15 @@ class DhanApi:
         # full session of 1-minute candles (verified live: 375 bars including
         # 09:15 IST). Datetime-form bounds can omit the 09:15 candle or return
         # an empty array, so both bounds must stay date-only.
+        return self.intraday_candles(security_id, session_date, interval=1)
+
+    def intraday_candles(self, security_id: str, session_date: str,
+                         interval: int = 1) -> dict[str, Any]:
+        if interval not in {1, 5, 15, 25, 60}:
+            raise ValueError("Dhan intraday interval must be 1, 5, 15, 25, or 60 minutes")
         result = self._request("POST", "/charts/intraday", payload={
             "securityId": str(security_id), "exchangeSegment": "NSE_EQ",
-            "instrument": "EQUITY", "interval": 1, "oi": False,
+            "instrument": "EQUITY", "interval": interval, "oi": False,
             "fromDate": session_date,
             "toDate": session_date})
         if not isinstance(result, dict):

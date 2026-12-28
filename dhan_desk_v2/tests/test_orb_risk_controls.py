@@ -1,0 +1,357 @@
+from datetime import date, datetime, timedelta, timezone
+from dataclasses import replace
+from decimal import Decimal
+from threading import Event
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from dhan_desk_v2.backtest import simulate_protective_exit
+from dhan_desk_v2.domain import DeskSettings
+from dhan_desk_v2.market_feed import Tick
+from dhan_desk_v2.opening_range import extract_closed_candles, extract_opening_range
+from dhan_desk_v2.risk import (exit_reason, initial_protective_stop,
+                               update_from_completed_candle)
+from dhan_desk_v2.runtime import DhanExecutionRuntime
+
+IST = ZoneInfo("Asia/Kolkata")
+DAY = date(2026, 12, 18)
+
+
+def payload(minutes):
+    start = datetime(2026, 12, 18, 3, 45, tzinfo=timezone.utc).timestamp()
+    return {"timestamp": [int(start + 60 * i) for i in range(minutes)],
+            "open": [100 + i for i in range(minutes)],
+            "high": [101 + i for i in range(minutes)],
+            "low": [99 + i for i in range(minutes)],
+            "close": [100.5 + i for i in range(minutes)]}
+
+
+@pytest.mark.parametrize("minutes", [1, 2])
+def test_selected_orb_aggregates_exact_first_n_candles(minutes):
+    result = extract_opening_range(payload(minutes), DAY,
+        datetime(2026, 12, 18, 9, 15 + minutes, 1, tzinfo=IST), minutes)
+    assert result["minutes"] == minutes
+    assert result["open"] == Decimal("100")
+    assert result["high"] == Decimal(str(101 + minutes - 1))
+    assert result["low"] == Decimal("99")
+    assert result["close"] == Decimal(str(100.5 + minutes - 1))
+
+
+@pytest.mark.parametrize("minutes", [1, 2])
+def test_orb_cannot_be_used_before_full_window_or_with_missing_candle(minutes):
+    with pytest.raises(ValueError, match="not complete"):
+        extract_opening_range(payload(minutes), DAY,
+            datetime(2026, 12, 18, 9, 15 + minutes - 1, 59, tzinfo=IST), minutes)
+    if minutes > 1:
+        broken = payload(minutes)
+        for values in broken.values():
+            del values[1]
+        with pytest.raises(ValueError, match="aligned|consecutive"):
+            extract_opening_range(broken, DAY,
+                datetime(2026, 12, 18, 9, 15 + minutes, 1, tzinfo=IST), minutes)
+
+
+@pytest.mark.parametrize("minutes", [1, 2, 3, 5])
+def test_trailing_interval_aggregates_only_complete_candles(minutes):
+    raw = payload(15)
+    now = datetime(2026, 12, 18, 9, 30, 3, tzinfo=IST)
+    bars = extract_closed_candles(raw, DAY, now, minutes)
+    assert bars
+    assert all(row["minutes"] == minutes for row in bars)
+    assert all(row["source"] == "DHAN_INTRADAY_1M" for row in bars)
+    assert all(datetime.fromisoformat(row["end"]) <= now.replace(second=0)
+               for row in bars)
+    assert all(row["close"] == Decimal(str(100.5 + int(
+        (datetime.fromisoformat(row["end"]).minute - 16) / 1)))
+               for row in bars)
+
+
+def test_independent_long_short_fixed_stops_and_opposite_orb_combine_tighter():
+    settings = DeskSettings(fixed_stop_enabled=True, opposite_orb_stop_enabled=True,
+        long_stop_percent=Decimal("1"), short_stop_percent=Decimal("2")).validate()
+    # Fixed stop rounded toward market; the opposite ORB boundary is farther away.
+    from dhan_desk_v2.domain import stop_price
+    long_fixed = stop_price(direction="LONG", fill=Decimal("100"), mode="PERCENT",
+        percent=settings.long_stop_percent, orb_high=Decimal("105"), orb_low=Decimal("95"))
+    short_fixed = stop_price(direction="SHORT", fill=Decimal("100"), mode="PERCENT",
+        percent=settings.short_stop_percent, orb_high=Decimal("105"), orb_low=Decimal("95"))
+    assert long_fixed == Decimal("99.00")
+    assert short_fixed == Decimal("102.00")
+    assert initial_protective_stop(direction="LONG", fill=Decimal("100"),
+        opening_high=Decimal("105"), opening_low=Decimal("95"), settings=settings,
+        tick_size=Decimal("0.05")) == Decimal("99.00")
+    assert initial_protective_stop(direction="SHORT", fill=Decimal("100"),
+        opening_high=Decimal("105"), opening_low=Decimal("95"), settings=settings,
+        tick_size=Decimal("0.05")) == Decimal("102.00")
+
+
+def test_breakeven_and_staged_trailing_use_close_not_intrabar_extreme():
+    config = DeskSettings(trailing_stop_enabled=True, trail_stage_enabled=True,
+        long_trail_percent=Decimal("1"), short_trail_percent=Decimal("1"),
+        long_trail_stage2_percent=Decimal("0.5"), short_trail_stage2_percent=Decimal("0.5"),
+        trail_stage2_activation_percent=Decimal("1"), break_even_enabled=True,
+        break_even_percent=Decimal("1")).validate()
+    state = update_from_completed_candle(direction="LONG", fill=Decimal("100"),
+        current_stop=None, favorable_extreme=None, trail_stage=0,
+        high=Decimal("101.20"), low=Decimal("100.10"), close=Decimal("100.80"),
+        settings=config, tick_size=Decimal("0.05"))
+    # A high above +1% does not activate stage 2 when the closed candle
+    # finishes below the +1% threshold.
+    assert state.trail_stage == 1
+    assert state.favorable_extreme == Decimal("100.80")
+    assert state.stop_price == Decimal("99.80")
+    # A subsequent adverse completed candle cannot move the stop backward.
+    later = update_from_completed_candle(direction="LONG", fill=Decimal("100"),
+        current_stop=state.stop_price, favorable_extreme=state.favorable_extreme,
+        trail_stage=state.trail_stage, high=Decimal("100.80"), low=Decimal("100.20"),
+        close=Decimal("100.40"), settings=config, tick_size=Decimal("0.05"))
+    assert later.stop_price == state.stop_price
+
+
+def test_short_trail_uses_short_values_and_tightens_monotonically():
+    config = DeskSettings(trailing_stop_enabled=True, trail_stage_enabled=False,
+        long_trail_percent=Decimal("2"), short_trail_percent=Decimal("0.5")).validate()
+    state = update_from_completed_candle(direction="SHORT", fill=Decimal("100"),
+        current_stop=None, favorable_extreme=None, trail_stage=0,
+        high=Decimal("100.2"), low=Decimal("99"), close=Decimal("99.4"),
+        settings=config, tick_size=Decimal("0.05"))
+    assert state.stop_price == Decimal("99.85")
+    assert exit_reason(direction="SHORT", price=Decimal("99.86"), stop=state.stop_price,
+                       target=None) == "STOP_LOSS"
+
+
+def test_exit_tie_break_is_stop_first_and_gap_through_is_backtestable():
+    assert exit_reason(direction="LONG", price=Decimal("100"), stop=Decimal("100"),
+                       target=Decimal("100")) == "STOP_LOSS"
+    config = DeskSettings(trailing_stop_enabled=False).validate()
+    result = simulate_protective_exit(direction="LONG", entry=Decimal("100"),
+        opening_high=Decimal("102"), opening_low=Decimal("98"), settings=config,
+        candles=[{"open": "98", "high": "100", "low": "97", "close": "99"}],
+        initial_stop=Decimal("99"))
+    assert result["reason"] == "STOP_LOSS"
+    assert result["exit_price"] == Decimal("98")
+
+
+class Store:
+    def __init__(self):
+        self.positions = []
+        self.persisted = []
+    def open_positions(self, _day): return list(self.positions)
+    def reserve_intent(self, _record): return True
+    def update_intent(self, *_args): pass
+    def confirm_position(self, _intent, position):
+        self.positions = [row for row in self.positions if row.position_id != position.position_id]
+        self.positions.append(position)
+    def update_position_state(self, position_id, stop, favorable, stage, index, candle, entry):
+        self.persisted.append(candle)
+        self.positions = [
+            replace(row, stop_price=stop, favorable_extreme=favorable, trail_stage=stage,
+                    entry_bar_index=index, last_processed_candle=candle, entry_at=entry)
+            if row.position_id == position_id else row for row in self.positions]
+
+
+class Broker:
+    def __init__(self): self.calls = []
+    def market_order(self, **kwargs):
+        self.calls.append(kwargs)
+        return {"orderId": str(len(self.calls))}
+
+
+def test_live_runtime_uses_dhan_closed_bars_once_and_persists_cursor():
+    clock = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    store = Store()
+    settings = DeskSettings(trailing_stop_enabled=True, trail_stage_enabled=True,
+        long_trail_percent=Decimal("1"), long_trail_stage2_percent=Decimal("0.5"),
+        trail_stage2_activation_percent=Decimal("1"), break_even_enabled=True).validate()
+    candle_payload = payload(8)
+    runtime = DhanExecutionRuntime(broker=Broker(), store=store,
+        readiness=lambda: {"dhan_authenticated": True, "ledger_healthy": True,
+                          "mapping_fresh": True, "opening_candle_complete": True,
+                          "live_switch": True}, settings=lambda: settings,
+        clock=lambda: clock[0], candle_fetcher=lambda *_args, **_kwargs: candle_payload)
+    runtime.load_session(DAY, [], {"ABC": {"security_id": "101", "tick_size": "0.05"}})
+    position = runtime.confirm_fill(intent_id="entry", position_id="p1", session_date=DAY,
+        symbol="ABC", security_id="101", direction="LONG", quantity=1,
+        average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
+    assert position.stop_price == Decimal("99")
+    # confirm_fill occurs at 09:20. At 09:22:03 the final complete 1m candle
+    # may be consumed; its close, not its high, drives the state.
+    clock[0] = datetime(2026, 12, 18, 9, 22, 3, tzinfo=IST)
+    result = runtime.on_timer()
+    assert result and result[-1]["status"] == "UPDATED"
+    assert runtime._positions["ABC"].trail_stage == 2
+    assert runtime._positions["ABC"].favorable_extreme == Decimal("106.5")
+    assert runtime._positions["ABC"].last_processed_candle is not None
+    assert store.persisted
+    prior_cursor = runtime._positions["ABC"].last_processed_candle
+    runtime.stop()
+    restarted = DhanExecutionRuntime(broker=Broker(), store=store, readiness=lambda: {},
+        settings=lambda: settings, clock=lambda: clock[0],
+        candle_fetcher=lambda *_args, **_kwargs: candle_payload)
+    restarted.load_session(DAY, [], {"ABC": {"security_id": "101"}})
+    assert restarted.on_timer() == []
+    assert restarted._positions["ABC"].last_processed_candle == prior_cursor
+    assert len(store.persisted) == 2
+    restarted.stop()
+
+
+def test_candle_fetch_failure_does_not_advance_position_cursor():
+    clock = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    store = Store()
+    settings = DeskSettings(trailing_stop_enabled=True).validate()
+    def fail_fetch(*_args, **_kwargs):
+        raise RuntimeError("temporary candle fetch failure")
+    runtime = DhanExecutionRuntime(broker=Broker(), store=store,
+        readiness=lambda: {}, settings=lambda: settings, clock=lambda: clock[0],
+        candle_fetcher=fail_fetch)
+    runtime.load_session(DAY, [], {"ABC": {"security_id": "101"}})
+    runtime.confirm_fill(intent_id="entry", position_id="p1", session_date=DAY,
+        symbol="ABC", security_id="101", direction="LONG", quantity=1,
+        average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
+    clock[0] = datetime(2026, 12, 18, 9, 22, 3, tzinfo=IST)
+    result = runtime.on_timer()
+    assert result[0]["status"] == "RETRY"
+    assert runtime._positions["ABC"].last_processed_candle is None
+    assert store.persisted == []
+    runtime.stop()
+
+
+def test_historical_price_does_not_send_order_and_current_tick_uses_local_stop():
+    clock = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    store = Store()
+    broker = Broker()
+    candles = payload(8)
+    candles["open"][5] = 98
+    candles["high"][5] = 100
+    candles["low"][5] = 97
+    candles["close"][5] = 98
+    settings = DeskSettings(fixed_stop_enabled=True, stop_mode="PERCENT",
+        stop_percent=Decimal("1")).validate()
+    runtime = DhanExecutionRuntime(broker=broker, store=store,
+        readiness=lambda: {"dhan_authenticated": True, "ledger_healthy": True},
+        settings=lambda: settings, clock=lambda: clock[0],
+        candle_fetcher=lambda *_args, **_kwargs: candles)
+    runtime.load_session(DAY, [], {"ABC": {"security_id": "101"}})
+    position = runtime.confirm_fill(intent_id="entry", position_id="p1", session_date=DAY,
+        symbol="ABC", security_id="101", direction="LONG", quantity=1,
+        average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
+    assert position.stop_price == Decimal("99.00")
+    clock[0] = datetime(2026, 12, 18, 9, 22, 3, tzinfo=IST)
+    assert runtime.on_timer() == []
+    assert broker.calls == []
+    stamp = clock[0].astimezone(timezone.utc)
+    result = runtime.on_tick(Tick("101", 98.0, stamp, 1, stamp))
+    assert any(row.get("reason") == "STOP_LOSS" for row in result)
+    assert broker.calls and broker.calls[0]["direction"] == "SHORT"
+    runtime.stop()
+
+
+def test_two_minute_orb_ignores_cached_one_minute_range():
+    now = datetime(2026, 12, 18, 9, 17, 5, tzinfo=IST)
+    stamp = now.astimezone(timezone.utc)
+    broker = Broker()
+    runtime = DhanExecutionRuntime(broker=broker, store=Store(),
+        readiness=lambda: dict.fromkeys(
+            ("dhan_authenticated", "mapping_fresh", "opening_candle_complete", "live_switch"), True),
+        settings=lambda: DeskSettings(orb_minutes=2, quantity=3), clock=lambda: now)
+    runtime.load_session(DAY, [{"symbol": "ABC", "direction": "SHORT"}],
+        {"ABC": {"security_id": "101"}}, {"ABC": {"minutes": 1, "high": 101, "low": 99}})
+    runtime.on_tick(Tick("101", 100.0, stamp, 1, stamp))
+    assert runtime.on_tick(Tick("101", 98.5, stamp, 1, stamp)) == []
+    runtime.set_opening_range("ABC", {"minutes": 2, "high": 103, "low": 98})
+    runtime.on_tick(Tick("101", 100.0, stamp, 1, stamp))
+    assert runtime.on_tick(Tick("101", 97.5, stamp, 1, stamp))[0]["status"] == "ACKNOWLEDGED"
+    assert [(row["direction"], row["quantity"]) for row in broker.calls] == [("SHORT", 3)]
+    runtime.stop()
+
+
+@pytest.mark.parametrize("trailing_interval", [0, 1, 2, 3, 5])
+def test_independent_intervals_do_not_use_entry_partial_candle(trailing_interval):
+    config = DeskSettings(orb_minutes=2, trailing_candle_minutes=trailing_interval,
+                          trailing_stop_enabled=True)
+    interval = trailing_interval or 2
+    opened = datetime(2026, 12, 18, 9, 15, tzinfo=IST)
+    clock = [opened + timedelta(minutes=2, seconds=15)]
+    request = []
+    def fetch(security_id, session, *, interval):
+        request.append((security_id, session, interval))
+        return payload(18)
+    runtime = DhanExecutionRuntime(broker=Broker(), store=Store(), readiness=lambda: {},
+        settings=lambda: config, clock=lambda: clock[0], candle_fetcher=fetch)
+    runtime.load_session(DAY, [], {"ABC": {"security_id": "101"}})
+    runtime.confirm_fill(intent_id="entry", position_id="pos", session_date=DAY,
+        symbol="ABC", security_id="101", direction="LONG", quantity=1,
+        average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
+    first_start = opened + timedelta(minutes=((2 // interval) + 1) * interval)
+    first_end = first_start + timedelta(minutes=interval)
+    clock[0] = first_end + timedelta(seconds=2)
+    assert runtime.on_timer() == [] and request == []
+    clock[0] += timedelta(seconds=1)
+    result = runtime.on_timer()
+    assert request == [("101", DAY.isoformat(), 1)]
+    assert [row["last_processed_candle"] for row in result] == [first_start.isoformat()]
+    runtime.stop()
+
+
+def test_missing_middle_candle_retries_before_advancing(monkeypatch):
+    clock = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    monotonic_clock = [100.0]
+    monkeypatch.setattr("dhan_desk_v2.runtime.monotonic", lambda: monotonic_clock[0])
+    full = payload(9)
+    data = [{key: values[:6] + values[7:] for key, values in full.items()}]
+    store = Store()
+    runtime = DhanExecutionRuntime(broker=Broker(), store=store, readiness=lambda: {},
+        settings=lambda: DeskSettings(trailing_stop_enabled=True), clock=lambda: clock[0],
+        candle_fetcher=lambda *_args, **_kwargs: data[0])
+    runtime.load_session(DAY, [], {"ABC": {"security_id": "101"}})
+    fill_args = dict(intent_id="entry", position_id="pos", session_date=DAY,
+        symbol="ABC", security_id="101", direction="LONG",
+        average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
+    runtime.confirm_fill(quantity=1, **fill_args)
+    clock[0] = datetime(2026, 12, 18, 9, 23, 3, tzinfo=IST)
+    assert [row["status"] for row in runtime.on_timer()] == ["UPDATED", "RETRY"]
+    assert store.persisted == ["2026-12-18T09:20:00+05:30"]
+    partial_fill = runtime.confirm_fill(quantity=2, **fill_args)
+    assert partial_fill.last_processed_candle == store.persisted[0]
+    assert runtime.on_timer() == []
+    data[0] = full
+    monotonic_clock[0] += 1
+    assert [row["status"] for row in runtime.on_timer()] == ["UPDATED", "UPDATED"]
+    assert [datetime.fromisoformat(stamp).minute for stamp in store.persisted] == [20, 21, 22]
+    runtime.stop()
+
+
+def test_slow_candle_read_cannot_delay_eod_exit():
+    now = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    fetching, release, sent = Event(), Event(), Event()
+    def slow_fetch(*_args, **_kwargs):
+        fetching.set()
+        release.wait(timeout=5)
+        return payload(8)
+    class SignallingBroker(Broker):
+        def market_order(self, **kwargs):
+            result = super().market_order(**kwargs)
+            sent.set()
+            return result
+    broker = SignallingBroker()
+    runtime = DhanExecutionRuntime(broker=broker, store=Store(),
+        readiness=lambda: {"dhan_authenticated": True, "ledger_healthy": True},
+        settings=lambda: DeskSettings(trailing_stop_enabled=True, eod_time="09:30"),
+        clock=lambda: now[0], candle_fetcher=slow_fetch, async_orders=True)
+    try:
+        runtime.load_session(DAY, [], {"ABC": {"security_id": "101"}})
+        runtime.confirm_fill(intent_id="entry", position_id="pos", session_date=DAY,
+            symbol="ABC", security_id="101", direction="LONG", quantity=1,
+            average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
+        now[0] += timedelta(minutes=1, seconds=3)
+        runtime.on_timer()
+        assert fetching.wait(timeout=2)
+        now[0] = now[0].replace(minute=30)
+        result = runtime.on_timer()
+        assert result[0]["reason"] == "EOD"
+        assert sent.wait(timeout=2)
+        assert broker.calls[0]["direction"] == "SHORT"
+    finally:
+        release.set()
+        runtime.stop()

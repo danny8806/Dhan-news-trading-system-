@@ -250,16 +250,83 @@
                     </select>
                   </div>
                   <div class="field">
-                    <label for="stopMode">Stop loss</label>
-                    <select id="stopMode">
-                      <option value="OFF">Off</option>
-                      <option value="ORB_HIGH_LOW">ORB high / low</option>
-                      <option value="PERCENT">Percent from fill</option>
+                    <label for="orbMinutes">Opening range window</label>
+                    <select id="orbMinutes">
+                      <option value="1">1 minute · first candle</option>
+                      <option value="2">2 minutes · first 2 candles</option>
                     </select>
                   </div>
-                  <div class="field hidden" id="stopPercentWrap">
-                    <label for="stopPercent">Stop %</label>
-                    <input id="stopPercent" type="number" min="0.1" max="20" step="0.1" value="1" inputmode="decimal" required>
+                  <div class="field">
+                    <label for="trailingCandleMinutes">Trailing update candle</label>
+                    <select id="trailingCandleMinutes">
+                      <option value="0">Same as ORB window</option>
+                      <option value="1">1 minute</option>
+                      <option value="2">2 minutes</option>
+                      <option value="3">3 minutes</option>
+                      <option value="5">5 minutes</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label><input id="fixedStopEnabled" type="checkbox"> Fixed stop loss</label>
+                  </div>
+                  <div class="field">
+                    <label for="longStopPercent">LONG fixed SL %</label>
+                    <input id="longStopPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                  </div>
+                  <div class="field">
+                    <label for="shortStopPercent">SHORT fixed SL %</label>
+                    <input id="shortStopPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                  </div>
+                  <div class="field">
+                    <label><input id="oppositeOrbStopEnabled" type="checkbox"> Opposite ORB boundary stop</label>
+                  </div>
+                  <div class="field">
+                    <label><input id="trailingStopEnabled" type="checkbox"> Trailing stop</label>
+                  </div>
+                  <div class="field">
+                    <label for="longTrailPercent">LONG trail distance %</label>
+                    <input id="longTrailPercent" type="number" min="0.5" max="2" step="0.1" value="1">
+                  </div>
+                  <div class="field">
+                    <label for="shortTrailPercent">SHORT trail distance %</label>
+                    <input id="shortTrailPercent" type="number" min="0.5" max="2" step="0.1" value="1">
+                  </div>
+                  <div class="field">
+                    <label><input id="trailStageEnabled" type="checkbox" checked> Tighten after favorable move</label>
+                  </div>
+                  <div class="field">
+                    <label for="trailActivationPercent">Trail starts after move %</label>
+                    <input id="trailActivationPercent" type="number" min="0" max="20" step="0.1" value="0">
+                  </div>
+                  <div class="field">
+                    <label for="trailStage2ActivationPercent">Tighten after move %</label>
+                    <input id="trailStage2ActivationPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                  </div>
+                  <div class="field">
+                    <label for="longTrailStage2Percent">LONG tighter trail %</label>
+                    <input id="longTrailStage2Percent" type="number" min="0.5" max="2" step="0.1" value="0.5">
+                  </div>
+                  <div class="field">
+                    <label for="shortTrailStage2Percent">SHORT tighter trail %</label>
+                    <input id="shortTrailStage2Percent" type="number" min="0.5" max="2" step="0.1" value="0.5">
+                  </div>
+                  <div class="field">
+                    <label for="trailReference">Trail reference</label>
+                    <select id="trailReference"><option value="CLOSE">Completed candle close</option></select>
+                  </div>
+                  <div class="field">
+                    <label><input id="breakEvenEnabled" type="checkbox"> Breakeven stop</label>
+                  </div>
+                  <div class="field">
+                    <label for="breakEvenPercent">Move to breakeven after %</label>
+                    <input id="breakEvenPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                  </div>
+                  <div class="field">
+                    <label><input id="targetEnabled" type="checkbox"> Percentage target</label>
+                  </div>
+                  <div class="field">
+                    <label for="targetPercent">Target %</label>
+                    <input id="targetPercent" type="number" min="0.1" max="20" step="0.1" value="1">
                   </div>
                   <div class="field">
                     <label for="eodTime">EOD exit (IST)</label>
@@ -387,7 +454,7 @@
       <section class="panel" aria-labelledby="orbTitle">
         <div class="panel-head">
           <div class="panel-heading">
-            <span class="section-kicker">Entry window · 09:16–09:30 IST</span>
+            <span class="section-kicker" id="entryWindowLabel">Entry window follows selected ORB</span>
             <h2 id="orbTitle">ORB Monitor</h2>
             <p>Opening ranges, last accepted tick and entry-window state per symbol.</p>
           </div>

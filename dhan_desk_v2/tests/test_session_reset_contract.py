@@ -270,21 +270,20 @@ def test_stored_skipped_marker_is_reported_without_clearing():
     assert _mutations(state) == []
 
 
-def test_scheduled_reset_blocked_by_live_switch_before_any_mutation():
+def test_scheduled_reset_works_with_live_switch_on():
     reset_at = datetime(2026, 12, 21, 7, 0, tzinfo=IST)
     state = _FakeResetStore(live=True)
-    with pytest.raises(ValueError, match="live switch OFF"):
-        _ledger_with_state(state).scheduled_reset_selection(NEXT_DAY, reset_at)
-    assert state.markers == {} and state.events == [] and _mutations(state) == []
+    assert _ledger_with_state(state).scheduled_reset_selection(NEXT_DAY, reset_at) == "RESET"
+    assert state.live is True
+    assert state.markers[NEXT_DAY][0] == "RESET"
 
 
-def test_scheduled_reset_blocked_by_order_activity_or_open_position():
+def test_scheduled_reset_clears_selection_despite_order_activity():
     reset_at = datetime(2026, 12, 21, 7, 0, tzinfo=IST)
     state = _FakeResetStore(order_activity=True)
-    with pytest.raises(ValueError, match="order activity or an open position"):
-        _ledger_with_state(state).scheduled_reset_selection(NEXT_DAY, reset_at)
-    assert NEXT_DAY not in state.sessions
-    assert state.markers == {} and state.events == [] and _mutations(state) == []
+    assert _ledger_with_state(state).scheduled_reset_selection(NEXT_DAY, reset_at) == "RESET"
+    assert state.sessions[NEXT_DAY][:2] == (None, False)
+    assert state.order_activity is True
 
 
 # ---------------------------------------------------------------------------
@@ -326,12 +325,12 @@ def test_has_order_activity_checks_today_positions_and_all_active_statuses():
     assert PostgresLedger._has_order_activity(conn, DAY) is True
     raw.execute("DELETE FROM dhan_desk_v2.positions")
 
-    # Any intent for the day protects the list regardless of its status.
+    # Terminal and never-sent intents do not count as active, even today.
     for status in ("BLOCKED_BEFORE_SEND", "FILLED", "REJECTED"):
         raw.execute("DELETE FROM dhan_desk_v2.order_intents")
         raw.execute("INSERT INTO dhan_desk_v2.order_intents VALUES (?,?,?)",
                     (DAY.isoformat(), "S000", status))
-        assert PostgresLedger._has_order_activity(conn, DAY) is True, status
+        assert PostgresLedger._has_order_activity(conn, DAY) is False, status
 
     # Intents from earlier days only protect when still active.
     for status in ACTIVE_ORDER_STATUSES:

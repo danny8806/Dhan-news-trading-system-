@@ -5,6 +5,7 @@ import csv
 import io
 from collections import Counter
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 import requests
 
@@ -18,6 +19,16 @@ class Instrument:
     security_id: str
     exchange_segment: str = "NSE_EQ"
     instrument: str = "EQUITY"
+    tick_size: Decimal = Decimal("0.05")
+
+
+def _tick_size(row: dict) -> Decimal:
+    raw = str(row.get("SEM_TICK_SIZE") or "0.05").strip()
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, TypeError, ValueError):
+        return Decimal("0.05")
+    return value if value.is_finite() and value > 0 else Decimal("0.05")
 
 
 def parse_master(csv_text: str, selected_symbols: set[str], allowed_universe: set[str]) -> dict[str, Instrument]:
@@ -39,7 +50,8 @@ def parse_master(csv_text: str, selected_symbols: set[str], allowed_universe: se
             continue
         security_id = (row.get("SEM_SMST_SECURITY_ID") or "").strip()
         if security_id.isdecimal():
-            found[symbol].append(Instrument(symbol=symbol, security_id=security_id))
+            found[symbol].append(Instrument(symbol=symbol, security_id=security_id,
+                                            tick_size=_tick_size(row)))
     ambiguous = [symbol for symbol, rows in found.items() if len(rows) > 1]
     missing = [symbol for symbol, rows in found.items() if not rows]
     unique = {symbol: rows[0] for symbol, rows in found.items() if len(rows) == 1}
@@ -79,7 +91,8 @@ def parse_master_partial(csv_text: str, selected_symbols: set[str],
             continue
         security_id = (row.get("SEM_SMST_SECURITY_ID") or "").strip()
         if security_id.isdecimal():
-            found[symbol].append(Instrument(symbol=symbol, security_id=security_id))
+            found[symbol].append(Instrument(symbol=symbol, security_id=security_id,
+                                            tick_size=_tick_size(row)))
     mapping: dict[str, Instrument] = {}
     errors: dict[str, str] = {}
     unique = {symbol: rows[0] for symbol, rows in found.items() if len(rows) == 1}

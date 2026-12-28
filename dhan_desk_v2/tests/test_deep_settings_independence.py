@@ -304,7 +304,12 @@ def test_runtime_settings_cache_invalidates_and_api_save_is_strict(monkeypatch):
         assert client.get("/api/settings").status_code == 200
         assert client.put("/api/settings", headers=origin_headers,
                           json=valid).status_code == 200
-        assert fake.saved == valid
+        assert fake.saved["quantity"] == 7
+        assert fake.saved["orb_minutes"] == 1
+        assert fake.saved["fixed_stop_enabled"] is True
+        assert fake.saved["long_stop_percent"] == "1.5"
+        assert fake.saved["short_stop_percent"] == "1.5"
+        assert fake.saved["trailing_stop_enabled"] is False
         assert spy.invalidations == 1
 
         # Boundary values accepted and normalized.
