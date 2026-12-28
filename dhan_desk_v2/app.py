@@ -837,8 +837,8 @@ class SettingsBody(BaseModel):
     entry_start: str = "09:16"
     entry_end: str = "09:30"
     entry_end_inclusive: bool = False
-    long_stop_percent: Decimal = Decimal("1")
-    short_stop_percent: Decimal = Decimal("1")
+    long_stop_percent: Decimal | None = None
+    short_stop_percent: Decimal | None = None
     trail_enabled: bool = False
     long_trail_percent: Decimal = Decimal("1")
     short_trail_percent: Decimal = Decimal("1")
@@ -1131,7 +1131,10 @@ def put_settings(body: SettingsBody):
              "capital_per_stock": str(policy.capital_per_stock), "trigger_mode": policy.trigger_mode,
              "stop_mode": policy.stop_mode, "stop_percent": str(policy.stop_percent),
              "eod_time": policy.eod_time,
-             **{k: (str(v) if isinstance(v, Decimal) else v) for k,v in body.model_dump(exclude={"size_mode","quantity","capital_per_stock","trigger_mode","stop_mode","stop_percent","eod_time"}).items()}}
+             **{k: (str(v) if isinstance(v, Decimal) else v)
+                for k,v in body.model_dump(include=body.model_fields_set - {
+                    "size_mode","quantity","capital_per_stock","trigger_mode",
+                    "stop_mode","stop_percent","eod_time"}).items()}}
     db.update_settings(saved)
     if execution_runtime:
         execution_runtime.invalidate_settings_cache()
