@@ -1475,12 +1475,12 @@ def ready():
 
 @app.get("/login")
 def login_page():
-    return FileResponse(STATIC / "login.html")
+    return FileResponse(STATIC / "login.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/")
 def dashboard():
-    return FileResponse(STATIC / "index.html")
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/auth/login")

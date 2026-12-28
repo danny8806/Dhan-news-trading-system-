@@ -1600,21 +1600,17 @@ function renderStatusMessages() {
 
 function renderAll() {
   if (!state) return;
-  renderTopbar();
-  renderReadiness();
-  renderLiveControl();
-  renderPreparationControls();
-  renderSelectionGroups();
-  renderSettings();
-  renderMetrics();
-  renderPositions();
-  renderBlotter();
-  renderHistory();
-  renderEquityChart();
-  renderMappingMonitor();
-  renderOrbMonitor();
-  renderEvents();
-  renderStatusMessages();
+  for (const render of [renderTopbar, renderReadiness, renderLiveControl,
+    renderPreparationControls, renderSelectionGroups, renderSettings,
+    renderMetrics, renderPositions, renderBlotter, renderHistory,
+    renderEquityChart, renderMappingMonitor, renderOrbMonitor,
+    renderEvents, renderStatusMessages]) {
+    try {
+      render();
+    } catch (error) {
+      console.error(`Dashboard panel ${render.name} failed`, error);
+    }
+  }
 }
 
 /* ── Refresh & polling ───────────────────────────────── */
