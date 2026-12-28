@@ -1154,14 +1154,12 @@ def put_settings(body: SettingsBody):
 
 @app.put("/api/live/control", dependencies=[Depends(require_login), Depends(require_origin)])
 def put_live_control(body: SwitchBody):
-    if body.enabled:
-        if execution_runtime is None or dhan is None:
-            raise HTTPException(503, "Dhan execution runtime is not connected")
-        _ledger().set_control(True)
-        log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
-                  retry_count=0, final_outcome="ENABLED")
-        return {"live_switch": True, "readiness": runtime_readiness()}
-    _ledger().set_control(False)
+    # The switch stores operator intent. Entry readiness is checked per order
+    # by the runtime, so the desk can be armed before session preparation.
+    _ledger().set_control(body.enabled)
+    outcome = "ENABLED" if body.enabled else "DISABLED"
     log_event(logger, logging.INFO, "dhan.control", stage="live_switch",
-              retry_count=0, final_outcome="DISABLED")
+              retry_count=0, final_outcome=outcome)
+    if body.enabled:
+        return {"live_switch": True, "readiness": runtime_readiness()}
     return {"live_switch": False}
