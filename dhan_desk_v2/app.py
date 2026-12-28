@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
 from dhan_desk_v2.auth import issue_session, valid_session
-from dhan_desk_v2.dhan_api import DhanApi
+from dhan_desk_v2.dhan_api import DhanApi, DhanLoginError
 from dhan_desk_v2.domain import DeskSettings, compatible_exit_time, parse_selection_csv
 from dhan_desk_v2.instrument_map import DhanInstrumentMaster
 from dhan_desk_v2.ledger import PostgresLedger
@@ -313,6 +313,7 @@ def auto_login_worker() -> None:
     global dhan
     next_run = time.monotonic()
     needs_components = False
+    login_failures = 0
     while not stop_auth.is_set():
         delay = max(0.0, next_run - time.monotonic())
         if stop_auth.wait(delay):
@@ -345,6 +346,7 @@ def auto_login_worker() -> None:
         auth_state.update(state="AUTHENTICATING", error=None)
         try:
             dhan.login()
+            login_failures = 0
             auth_state.update(state="AUTHENTICATED", last_success=datetime.now(IST).isoformat(), error=None)
             target = _next_login_time(datetime.now(IST))
             next_run = time.monotonic() + max(60.0, (target - datetime.now(IST)).total_seconds())
@@ -352,10 +354,12 @@ def auto_login_worker() -> None:
                       retry_count=0, final_outcome="AUTHENTICATED")
         except Exception as exc:
             # Keep provider response bodies and credential material out of logs/UI.
-            auth_state.update(state="FAILED", error=type(exc).__name__)
+            login_failures += 1
+            error = str(exc) if isinstance(exc, DhanLoginError) else type(exc).__name__
+            auth_state.update(state="FAILED", error=error)
             log_event(logger, logging.WARNING, "dhan.auth", stage="auth_login",
-                      error=exc, retry_count=0, final_outcome="FAILED")
-            next_run = time.monotonic() + 300
+                      error=error, retry_count=login_failures, final_outcome="FAILED")
+            next_run = time.monotonic() + (35 if login_failures <= 2 else 300)
 
 
 def runtime_settings() -> DeskSettings:

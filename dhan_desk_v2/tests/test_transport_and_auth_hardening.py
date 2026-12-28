@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 import dhan_desk_v2.app as service
 import dhan_desk_v2.dhan_api as api_module
-from dhan_desk_v2.dhan_api import (API_URL, AUTH_URL, DhanApi,
+from dhan_desk_v2.dhan_api import (API_URL, AUTH_URL, DhanApi, DhanLoginError,
                                    DhanOrderRejectedError)
 from dhan_desk_v2.market_feed import (FEED_URL, DhanTickerFeed,
                                      subscription_messages)
@@ -1179,7 +1179,7 @@ def test_login_profile_mismatch_clears_token():
         raise AssertionError(f"unexpected {method} {url}")
 
     client, session = api_client(handler)
-    with pytest.raises(RuntimeError, match="profile account binding mismatch"):
+    with pytest.raises(DhanLoginError, match="^PROFILE_ACCOUNT_MISMATCH$"):
         client.login()
     assert [call[:2] for call in session.calls] == [
         ("POST", AUTH_URL), ("GET", API_URL + "/profile")]
@@ -1203,8 +1203,9 @@ def test_login_profile_transport_failure_clears_token(monkeypatch):
         raise AssertionError(f"unexpected {method} {url}")
 
     client, session = api_client(handler)
-    with pytest.raises(requests.ConnectionError):
+    with pytest.raises(DhanLoginError, match="^PROFILE_REQUEST_FAILED$") as failed:
         client.login()
+    assert failed.value.__suppress_context__
     assert [call[:2] for call in session.calls] == [
         ("POST", AUTH_URL),
         ("GET", API_URL + "/profile"),

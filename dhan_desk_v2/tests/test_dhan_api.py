@@ -3,7 +3,9 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 
-from dhan_desk_v2.dhan_api import DhanApi, current_totp
+import pytest
+
+from dhan_desk_v2.dhan_api import DhanApi, DhanLoginError, current_totp
 
 
 class FakeResponse:
@@ -131,6 +133,42 @@ def test_authentication_account_mismatch_clears_token():
     else:
         raise AssertionError("account mismatch must fail closed")
     assert not client.authenticated
+
+
+@pytest.mark.parametrize("existing_token", ["", "verified-token"])
+def test_candidate_token_is_published_only_after_account_check(existing_token):
+    class RenewingSession(FakeSession):
+        profile_status = 403
+
+        def request(self, method, url, **kwargs):
+            assert method == "GET" and url.endswith("/profile")
+            assert kwargs["headers"]["access-token"] == "test-token"
+            assert client.feed_token() == existing_token
+            return FakeResponse({"dhanClientId": "1234567890"}, self.profile_status)
+
+    session = RenewingSession()
+    client = DhanApi("1234567890", "1234", "JBSWY3DPEHPK3PXP", session)
+    client._token = existing_token
+    client._expires_at = datetime.now(ZoneInfo("Asia/Kolkata")) + timedelta(hours=1)
+    with pytest.raises(DhanLoginError, match="^PROFILE_REQUEST_FAILED$"):
+        client.login()
+    assert client.feed_token() == existing_token
+    session.profile_status = 200
+    assert client.login()["authenticated"] is True
+    assert client.feed_token() == "test-token"
+
+
+def test_token_without_expiry_offset_uses_ist():
+    class NaiveExpirySession(FakeSession):
+        def post(self, url, **kwargs):
+            expiry = datetime.now(ZoneInfo("Asia/Kolkata")) + timedelta(hours=3)
+            return FakeResponse({"dhanClientId": "1234567890", "accessToken": "test-token",
+                                 "expiryTime": expiry.replace(tzinfo=None).isoformat()})
+
+    client = DhanApi("1234567890", "1234", "JBSWY3DPEHPK3PXP", NaiveExpirySession())
+    assert client.login()["authenticated"] is True
+    remaining = client.token_expiry - datetime.now(ZoneInfo("Asia/Kolkata"))
+    assert timedelta(hours=2, minutes=59) < remaining <= timedelta(hours=3)
 
 
 def test_shared_request_scheduler_spaces_concurrent_reads():

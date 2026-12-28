@@ -4,6 +4,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import dhan_desk_v2.app as service
+from dhan_desk_v2.dhan_api import DhanLoginError
 from dhan_desk_v2.domain import DeskSettings
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.runtime import DhanExecutionRuntime, Position
@@ -77,6 +78,45 @@ def test_auto_login_worker_reports_missing_credentials_without_crashing(monkeypa
                                   "last_success": None,
                                   "error": "Dhan credentials are not configured"}
     assert not worker.is_alive()
+
+
+def test_login_worker_backs_off_after_two_quick_retries_and_recovers(monkeypatch):
+    class VirtualWait:
+        now = 0.0
+        stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, seconds):
+            self.now += seconds
+            return self.stopped
+
+    timer = VirtualWait()
+    calls = []
+    observed_errors = []
+    snapshot = {"state": "NOT_CONFIGURED", "last_success": None, "error": None}
+
+    class Broker:
+        def login(self):
+            calls.append(timer.now)
+            if len(calls) < 4:
+                raise DhanLoginError("TOKEN_NOT_ISSUED")
+            timer.stopped = True
+
+    def record(*args, **kwargs):
+        if kwargs.get("final_outcome") == "FAILED":
+            observed_errors.append((kwargs["error"], kwargs["retry_count"]))
+
+    monkeypatch.setattr(service, "dhan", Broker())
+    monkeypatch.setattr(service, "auth_state", snapshot)
+    monkeypatch.setattr(service, "stop_auth", timer)
+    monkeypatch.setattr(service, "log_event", record)
+    monkeypatch.setattr(service.time, "monotonic", lambda: timer.now)
+    service.auto_login_worker()
+    assert calls == [0, 35, 70, 370]
+    assert observed_errors == [("TOKEN_NOT_ISSUED", n) for n in (1, 2, 3)]
+    assert snapshot["state"] == "AUTHENTICATED" and snapshot["error"] is None
 
 
 class ReconcileDhan:

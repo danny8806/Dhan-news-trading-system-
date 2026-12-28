@@ -31,6 +31,10 @@ class DhanOrderRejectedError(RuntimeError):
     """The broker explicitly rejected an order before accepting it."""
 
 
+class DhanLoginError(RuntimeError):
+    """Safe diagnostic code for a failed authentication phase."""
+
+
 def current_totp(secret: str, timestamp: float | None = None) -> str:
     clean = secret.strip().replace(" ", "").upper()
     key = base64.b32decode(clean + "=" * ((8 - len(clean) % 8) % 8))
@@ -109,33 +113,56 @@ class DhanApi:
             return self._created_at
 
     def login(self) -> dict[str, Any]:
-        response = self._session.post(AUTH_URL,
-            params={"dhanClientId": self.client_id, "pin": self._pin,
-                    "totp": current_totp(self._totp_secret)},
-            timeout=(5, 20), allow_redirects=False)
-        response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, dict) or not payload.get("accessToken") or str(payload.get("dhanClientId")) != self.client_id:
-            raise RuntimeError("Dhan authentication response did not match the configured account")
+        try:
+            response = self._session.post(AUTH_URL,
+                params={"dhanClientId": self.client_id, "pin": self._pin,
+                        "totp": current_totp(self._totp_secret)},
+                timeout=(5, 20), allow_redirects=False)
+            response.raise_for_status()
+        except requests.RequestException:
+            raise DhanLoginError("TOKEN_REQUEST_FAILED") from None
+        try:
+            payload = response.json()
+        except ValueError:
+            raise DhanLoginError("INVALID_TOKEN_RESPONSE") from None
+        if not isinstance(payload, dict) or not payload.get("accessToken"):
+            raise DhanLoginError("TOKEN_NOT_ISSUED")
+        if str(payload.get("dhanClientId")) != self.client_id:
+            raise DhanLoginError("TOKEN_ACCOUNT_MISMATCH")
         expiry_raw = payload.get("expiryTime")
-        expiry = (datetime.fromisoformat(str(expiry_raw).replace("Z", "+00:00")).astimezone(IST)
-                  if expiry_raw else datetime.now(IST) + timedelta(hours=24))
+        try:
+            expiry = (datetime.fromisoformat(str(expiry_raw).replace("Z", "+00:00"))
+                      if expiry_raw else datetime.now(IST) + timedelta(hours=24))
+        except ValueError:
+            raise DhanLoginError("INVALID_TOKEN_EXPIRY") from None
+        expiry = expiry.astimezone(IST) if expiry.tzinfo else expiry.replace(tzinfo=IST)
+        if expiry <= datetime.now(IST):
+            raise DhanLoginError("ISSUED_TOKEN_EXPIRED")
+        candidate = str(payload["accessToken"])
+        try:
+            result = self._request("GET", "/profile", profile_candidate=candidate)
+        except Exception:
+            raise DhanLoginError("PROFILE_REQUEST_FAILED") from None
+        profile = self._bound_profile(result)
         with self._lock:
-            self._token = str(payload["accessToken"])
+            if expiry <= datetime.now(IST):
+                raise DhanLoginError("ISSUED_TOKEN_EXPIRED")
+            self._token = candidate
             self._expires_at = expiry
             self._created_at = datetime.now(IST)
-        try:
-            return self.profile()
-        except Exception:
-            # Never leave a token active when account binding verification fails.
-            self.logout_local()
-            raise
+        return profile
 
     def _request(self, method: str, path: str, *, payload: dict | None = None,
-                 timeout: tuple[int, int] = (5, 20)) -> Any:
-        with self._lock:
-            token = self._token
-            expires_at = self._expires_at
+                 timeout: tuple[int, int] = (5, 20),
+                 profile_candidate: str | None = None) -> Any:
+        if profile_candidate is not None:
+            if (method, path) != ("GET", "/profile"):
+                raise ValueError("Candidate authentication can only validate a profile")
+            token, expires_at = profile_candidate, None
+        else:
+            with self._lock:
+                token = self._token
+                expires_at = self._expires_at
         if not token:
             raise RuntimeError("Dhan session is not authenticated")
         if expires_at is not None and datetime.now(IST) >= expires_at:
@@ -189,9 +216,11 @@ class DhanApi:
         return result
 
     def profile(self) -> dict[str, Any]:
-        result = self._request("GET", "/profile")
+        return self._bound_profile(self._request("GET", "/profile"))
+
+    def _bound_profile(self, result: Any) -> dict[str, Any]:
         if not isinstance(result, dict) or str(result.get("dhanClientId")) != self.client_id:
-            raise RuntimeError("Dhan profile account binding mismatch")
+            raise DhanLoginError("PROFILE_ACCOUNT_MISMATCH")
         return {"dhan_client_id": self.client_id, "authenticated": True}
 
     def account_books(self) -> dict[str, Any]:
