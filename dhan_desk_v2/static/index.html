@@ -267,7 +267,7 @@
                     </select>
                   </div>
                   <div class="field">
-                    <label><input id="fixedStopEnabled" type="checkbox"> Fixed stop loss</label>
+                    <label class="setting-toggle" for="fixedStopEnabled"><span class="setting-toggle-copy">Fixed stop loss</span><input id="fixedStopEnabled" type="checkbox" role="switch"><span class="setting-toggle-state" aria-hidden="true">OFF</span></label>
                   </div>
                   <div class="field">
                     <label for="longStopPercent">LONG fixed SL %</label>
@@ -278,10 +278,10 @@
                     <input id="shortStopPercent" type="number" min="0.1" max="20" step="any" value="1">
                   </div>
                   <div class="field">
-                    <label><input id="oppositeOrbStopEnabled" type="checkbox"> Opposite ORB boundary stop</label>
+                    <label class="setting-toggle" for="oppositeOrbStopEnabled"><span class="setting-toggle-copy">Opposite ORB boundary stop</span><input id="oppositeOrbStopEnabled" type="checkbox" role="switch"><span class="setting-toggle-state" aria-hidden="true">OFF</span></label>
                   </div>
                   <div class="field">
-                    <label><input id="trailingStopEnabled" type="checkbox"> Trailing stop</label>
+                    <label class="setting-toggle" for="trailingStopEnabled"><span class="setting-toggle-copy">Trailing stop</span><input id="trailingStopEnabled" type="checkbox" role="switch"><span class="setting-toggle-state" aria-hidden="true">OFF</span></label>
                   </div>
                   <div class="field">
                     <label for="longTrailPercent">LONG trail distance %</label>
@@ -296,7 +296,7 @@
                     </datalist>
                   </div>
                   <div class="field">
-                    <label><input id="trailStageEnabled" type="checkbox" checked> Tighten after favorable move</label>
+                    <label class="setting-toggle" for="trailStageEnabled"><span class="setting-toggle-copy">Tighten after favorable move</span><input id="trailStageEnabled" type="checkbox" checked role="switch"><span class="setting-toggle-state" aria-hidden="true">OFF</span></label>
                   </div>
                   <div class="field">
                     <label for="trailActivationPercent">Trail starts after move %</label>
@@ -319,14 +319,14 @@
                     <select id="trailReference"><option value="CLOSE">Completed candle close</option></select>
                   </div>
                   <div class="field">
-                    <label><input id="breakEvenEnabled" type="checkbox"> Breakeven stop</label>
+                    <label class="setting-toggle" for="breakEvenEnabled"><span class="setting-toggle-copy">Breakeven stop</span><input id="breakEvenEnabled" type="checkbox" role="switch"><span class="setting-toggle-state" aria-hidden="true">OFF</span></label>
                   </div>
                   <div class="field">
                     <label for="breakEvenPercent">Move to breakeven after %</label>
                     <input id="breakEvenPercent" type="number" min="0.1" max="20" step="any" value="1">
                   </div>
                   <div class="field">
-                    <label><input id="targetEnabled" type="checkbox"> Percentage target</label>
+                    <label class="setting-toggle" for="targetEnabled"><span class="setting-toggle-copy">Percentage target</span><input id="targetEnabled" type="checkbox" role="switch"><span class="setting-toggle-state" aria-hidden="true">OFF</span></label>
                   </div>
                   <div class="field">
                     <label for="targetPercent">Target %</label>

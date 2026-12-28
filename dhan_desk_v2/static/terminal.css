@@ -360,6 +360,20 @@ input[type="search"]::-webkit-search-cancel-button{filter:invert(.6)}
 .settings-summary:empty{display:none}
 .summary-chip{padding:3px 8px;border:1px solid var(--line-soft);border-radius:6px;background:rgba(146,164,184,.06);color:var(--text-2);font-size:11px;font-weight:600;white-space:nowrap;line-height:1.4}
 .setting-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px 10px}
+.setting-toggle{display:flex;align-items:center;gap:10px;min-height:48px;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--surface-inset);cursor:pointer;transition:border-color .15s,background .15s}
+.setting-toggle:hover{border-color:var(--line-strong);background:var(--surface-2)}
+.setting-toggle:has(input:checked){border-color:rgba(54,211,153,.34);background:rgba(54,211,153,.075)}
+.setting-toggle:has(input:disabled){opacity:.55;cursor:not-allowed}
+.setting-toggle-copy{flex:1;color:var(--text-2);font-size:12px;font-weight:600;line-height:1.35}
+.setting-toggle input[type="checkbox"]{appearance:none;-webkit-appearance:none;position:relative;flex:none;width:38px;height:22px;margin:0;border:1px solid #40546b;border-radius:99px;background:#253449;cursor:pointer;transition:background .16s,border-color .16s}
+.setting-toggle input[type="checkbox"]::before{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#a5b3c1;transition:transform .16s,background .16s}
+.setting-toggle input[type="checkbox"]:checked{background:rgba(54,211,153,.35);border-color:#36d399}
+.setting-toggle input[type="checkbox"]:checked::before{transform:translateX(16px);background:#75eac0}
+.setting-toggle input[type="checkbox"]:focus-visible{outline:2px solid #83d8f6;outline-offset:3px}
+.setting-toggle input[type="checkbox"]:disabled{cursor:not-allowed}
+.setting-toggle-state{width:26px;text-align:right;font-family:var(--font-mono);font-size:10px;font-weight:700;color:var(--muted)}
+.setting-toggle:has(input:checked) .setting-toggle-state{color:#75eac0}
+.setting-grid .field.is-inactive{opacity:.5}
 .settings-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px}
 .settings-state{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:var(--muted)}
 .settings-state::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}

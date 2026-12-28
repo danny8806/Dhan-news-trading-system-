@@ -819,6 +819,21 @@ function syncSettingControls() {
   for (const element of $("settingsForm").querySelectorAll("input,select")) {
     element.disabled = liveOn || settingsSaving;
   }
+  for (const input of $("settingsForm").querySelectorAll('.setting-toggle input[type="checkbox"]')) {
+    input.closest(".setting-toggle").querySelector(".setting-toggle-state").textContent = input.checked ? "ON" : "OFF";
+  }
+  const dependent = {
+    fixedStopEnabled: ["longStopPercent", "shortStopPercent"],
+    trailingStopEnabled: ["trailingCandleMinutes", "longTrailPercent", "shortTrailPercent", "trailStageEnabled", "trailActivationPercent", "trailStage2ActivationPercent", "longTrailStage2Percent", "shortTrailStage2Percent", "trailReference"],
+    breakEvenEnabled: ["breakEvenPercent"],
+    targetEnabled: ["targetPercent"]
+  };
+  for (const [switchId, fieldIds] of Object.entries(dependent)) {
+    for (const id of fieldIds) {
+      const active = $(switchId).checked && (switchId !== "trailingStopEnabled" || !["trailStage2ActivationPercent", "longTrailStage2Percent", "shortTrailStage2Percent"].includes(id) || $("trailStageEnabled").checked);
+      $(id).closest(".field").classList.toggle("is-inactive", !active);
+    }
+  }
   updateSettingsActionState(liveOn);
 }
 
