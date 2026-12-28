@@ -35,6 +35,7 @@ def extract_closed_candles(payload: dict, session: date, now: datetime,
     session_start = datetime.combine(session, time(9, 15), IST)
     cutoff = now.astimezone(IST) - timedelta(seconds=max(0, grace_seconds))
     rows: dict[datetime, tuple[Decimal, Decimal, Decimal, Decimal]] = {}
+    conflicting: set[datetime] = set()
     for index, raw in enumerate(data[timestamp_key]):
         try:
             stamp = _candle_timestamp(raw, timestamp_key == "start_Time")
@@ -48,6 +49,8 @@ def extract_closed_candles(payload: dict, session: date, now: datetime,
                 or not all(value.is_finite() and value > 0 for value in values)
                 or low > min(op, close) or high < max(op, close) or low > high):
             continue
+        if stamp in rows and rows[stamp] != values:
+            conflicting.add(stamp)
         rows[stamp] = values
     elapsed = max(0, int((cutoff - session_start).total_seconds() // 60))
     complete_count = min(375 // interval, elapsed // interval)
@@ -55,7 +58,7 @@ def extract_closed_candles(payload: dict, session: date, now: datetime,
     for group_index in range(complete_count):
         start = session_start + timedelta(minutes=group_index * interval)
         stamps = [start + timedelta(minutes=offset) for offset in range(interval)]
-        if not all(stamp in rows for stamp in stamps):
+        if not all(stamp in rows and stamp not in conflicting for stamp in stamps):
             continue
         values = [rows[stamp] for stamp in stamps]
         end = start + timedelta(minutes=interval)

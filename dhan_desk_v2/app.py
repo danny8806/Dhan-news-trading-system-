@@ -21,11 +21,11 @@ from pydantic import BaseModel, ConfigDict
 
 from dhan_desk_v2.auth import issue_session, valid_session
 from dhan_desk_v2.dhan_api import DhanApi
-from dhan_desk_v2.domain import DeskSettings, parse_selection_csv
+from dhan_desk_v2.domain import DeskSettings, compatible_exit_time, parse_selection_csv
 from dhan_desk_v2.instrument_map import DhanInstrumentMaster
 from dhan_desk_v2.ledger import PostgresLedger
 from dhan_desk_v2.observability import log_event
-from dhan_desk_v2.session_coordinator import DhanSessionCoordinator
+from dhan_desk_v2.session_coordinator import DhanSessionCoordinator, QUOTE_CUTOFF, QUOTE_WINDOW
 from dhan_desk_v2.runtime import DhanExecutionRuntime, REQUIRED_ENTRY_GATES
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.order_update import OrderUpdateSupervisor
@@ -371,7 +371,7 @@ def runtime_settings() -> DeskSettings:
         trigger_mode=str(saved.get("trigger_mode", "SIGNAL_DIRECTION")),
         stop_mode=str(saved.get("stop_mode", "OFF")),
         stop_percent=Decimal(str(saved.get("stop_percent", "1"))),
-        eod_time=str(saved.get("eod_time", "15:00")),
+        eod_time=compatible_exit_time(str(saved.get("eod_time", "15:00"))),
         orb_minutes=int(saved.get("orb_minutes", 1)),
         trailing_candle_minutes=int(saved.get("trailing_candle_minutes", 0) or 0),
         fixed_stop_enabled=saved.get("fixed_stop_enabled"),
@@ -425,13 +425,17 @@ def runtime_readiness() -> dict:
     feed_age = feed_snapshot.get("last_tick_age_seconds")
     now_minutes = datetime.now(IST).hour * 60 + datetime.now(IST).minute
     try:
-        orb_minutes = runtime_settings().validate().orb_minutes
+        policy = runtime_settings().validate()
+        orb_minutes = policy.orb_minutes
+        exit_hour, exit_minute = map(int, policy.eod_time.split(":"))
+        entry_cutoff = min(9 * 60 + 30, exit_hour * 60 + exit_minute)
     except Exception as exc:
         log_event(logger, logging.WARNING, "dhan.settings", stage="runtime_settings_read",
                   error=exc, retry_count=0, final_outcome="ENTRIES_UNREADY")
         orb_minutes = None
+        entry_cutoff = 0
     in_entry_window = (orb_minutes is not None
-                       and 9 * 60 + 15 + orb_minutes <= now_minutes < 9 * 60 + 30)
+                       and 9 * 60 + 15 + orb_minutes <= now_minutes < entry_cutoff)
     feed_ok = bool(session_coordinator and session_coordinator.feed_state == "CONNECTED" and
                    (not in_entry_window or (feed_age is not None and feed_age <= 90)))
     order_message_age = None
@@ -565,14 +569,19 @@ def _book_order_key(row: dict | None) -> str:
                            "order_id", default="") or "")
 
 
-def _intent_reason(intent: dict) -> str | None:
+def _intent_payload(intent: dict) -> dict:
     payload = intent.get("payload")
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
         except ValueError:
             payload = None
-    if isinstance(payload, dict) and payload.get("reason") is not None:
+    return payload if isinstance(payload, dict) else {}
+
+
+def _intent_reason(intent: dict) -> str | None:
+    payload = _intent_payload(intent)
+    if payload.get("reason") is not None:
         return str(payload["reason"])
     reason = intent.get("reason")
     return str(reason) if reason is not None else None
@@ -758,7 +767,14 @@ def reconcile_broker_books() -> None:
             average=(_book_value(broker_position, "buyAvg", "BuyAvg") if direction=="LONG" else
                      _book_value(broker_position, "sellAvg", "SellAvg"))
             average=average or _book_value(broker_position, "costPrice", "CostPrice", "averagePrice", "AveragePrice")
-            opening=_ranges_for(intent_day).get(intent["symbol"])
+            entry_context = _intent_payload(intent).get("entry_context")
+            fill_context = {}
+            if isinstance(entry_context, dict):
+                opening = {"high": entry_context.get("opening_high"),
+                           "low": entry_context.get("opening_low")}
+                fill_context["entry_context"] = entry_context
+            else:
+                opening = _ranges_for(intent_day).get(intent["symbol"])
             if not net or average is None or not opening:
                 continue
             position_id=str(_book_value(broker_position, "positionId", "PositionId", default=None) or
@@ -770,7 +786,7 @@ def reconcile_broker_books() -> None:
                 direction=direction,quantity=abs(net),average_fill=Decimal(str(average)),
                 opening_high=Decimal(str(opening["high"])),opening_low=Decimal(str(opening["low"])),
                 intent_status=fill_status,
-                intent_detail={"target_quantity": target_quantity})
+                intent_detail={"target_quantity": target_quantity}, **fill_context)
         except Exception as exc:
             # One malformed/rejected symbol must not block other symbols.
             log_event(logger, logging.WARNING, "dhan.reconcile",
@@ -910,7 +926,7 @@ def runtime_worker() -> None:
         # throttled batched REST LTP snapshot. This is an exit/stop fallback;
         # it is never used to authorize a new entry.
         now = datetime.now(IST)
-        if is_regular_session(now.date()) and day_time(9, 15) <= now.time() < day_time(15, 5):
+        if is_regular_session(now.date()) and day_time(9, 15) <= now.time() < QUOTE_CUTOFF:
             feed_state = session_coordinator.feed_state if session_coordinator else "NOT_CONFIGURED"
             if feed_state != "CONNECTED" and time.monotonic() - last_fallback_poll >= 1.05:
                 try:
@@ -1304,7 +1320,7 @@ def _metrics_payload(db, day: date, positions: list[dict]) -> dict:
 
 def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
                       positions: list[dict], ranges: dict, now: datetime,
-                      orb_minutes: int = 1):
+                      orb_minutes: int = 1, eod_time: str = "15:00"):
     raw_selection = current.get("selection")
     selection = [row for row in raw_selection if isinstance(row, dict)] \
         if isinstance(raw_selection, list) else []
@@ -1398,7 +1414,7 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
         "entry_window": in_window,
         "entry_window_start": (datetime.combine(now.date(), day_time(9, 15), IST)
                                 + timedelta(minutes=orb_minutes)).strftime("%H:%M"),
-        "entry_window_end": "09:30",
+        "entry_window_end": min("09:30", eod_time),
         "opening_candle_ready_after": (datetime.combine(now.date(), day_time(9, 15), IST)
                                         + timedelta(minutes=orb_minutes)).strftime("%H:%M"),
         "orb_minutes": orb_minutes,
@@ -1522,9 +1538,13 @@ def state():
     positions = _positions_payload(db, day, ticks, now)
     raw_ranges = _state_call(db, "opening_ranges", day, default={})
     ranges = raw_ranges if isinstance(raw_ranges, dict) else {}
+    saved_settings = dict(db.settings())
+    if "eod_time" in saved_settings:
+        saved_settings["eod_time"] = compatible_exit_time(saved_settings["eod_time"])
+    orb_minutes = int(saved_settings.get("orb_minutes", 1))
     mapping_monitor, orb_monitor = _monitor_payloads(
         current, readiness, ticks, positions, ranges, now,
-        orb_minutes=int(db.settings().get("orb_minutes", 1)))
+        orb_minutes=orb_minutes, eod_time=saved_settings.get("eod_time", "15:00"))
     orders = _state_call(db, "recent_orders", day, default=[])
     trades = _state_call(db, "recent_trades", day, default=[])
     fills = _state_call(db, "recent_fills", day, default=[])
@@ -1534,13 +1554,13 @@ def state():
     metrics = _metrics_payload(db, day, positions)
     telemetry = _runtime_telemetry()
     return {"session_date": day.isoformat(), "server_time": now.isoformat(),
-            "selection": current, "settings": db.settings(),
+            "selection": current, "settings": saved_settings,
             "live_switch": db.read_control(), "dhan_auth": dict(auth_state),
             "universe_count": len(load_universe()),
             "mapping_ready": _mapping_complete(current.get("selection"), current.get("mapping")),
             "market_feed": {**({"state":"NOT_CONFIGURED"} if session_coordinator is None else session_coordinator.snapshot()),
-                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":"09:15–15:00 IST",
-                            "opening_range_after":f"09:{15 + int(db.settings().get('orb_minutes', 1)):02d} IST"},
+                            "connect_trigger":"EXACT_MAPPING_READY","tick_window":QUOTE_WINDOW,
+                            "opening_range_after":f"09:{15 + orb_minutes:02d} IST"},
             "execution_runtime": "CONNECTED" if execution_runtime else "NOT_CONFIGURED",
             "readiness": readiness,
             "entry_ready": _entry_ready(readiness),
@@ -1702,19 +1722,36 @@ def put_settings(body: SettingsBody):
     if db.read_control():
         raise HTTPException(409, "Turn the live switch OFF before changing settings")
     previous_settings = db.settings()
+    supplied = body.model_fields_set
+    base_fields = ("size_mode", "quantity", "capital_per_stock", "trigger_mode",
+                   "stop_mode", "stop_percent", "eod_time", "same_candle_rule")
+    saved_base = {key: previous_settings[key] for key in base_fields if key in previous_settings}
+    if "eod_time" in saved_base:
+        saved_base["eod_time"] = compatible_exit_time(saved_base["eod_time"])
+    body = SettingsBody.model_validate({
+        **saved_base,
+        **body.model_dump(exclude_unset=True),
+    })
     prior = lambda key, default: previous_settings.get(key, default)
     orb_minutes = int(body.orb_minutes if body.orb_minutes is not None
                       else prior("orb_minutes", 1))
     trailing_minutes = (body.trailing_candle_minutes if body.trailing_candle_minutes is not None
                         else prior("trailing_candle_minutes", 0))
     fixed_enabled = (body.fixed_stop_enabled if body.fixed_stop_enabled is not None
-                     else body.stop_mode == "PERCENT")
+                     else prior("fixed_stop_enabled", body.stop_mode == "PERCENT")
+                     if "stop_mode" not in supplied else body.stop_mode == "PERCENT")
     orb_enabled = (body.opposite_orb_stop_enabled if body.opposite_orb_stop_enabled is not None
-                   else body.stop_mode == "ORB_HIGH_LOW")
-    long_stop = (body.long_stop_percent if body.long_stop_percent is not None else
-                 Decimal(str(prior("long_stop_percent", body.stop_percent))))
-    short_stop = (body.short_stop_percent if body.short_stop_percent is not None else
-                  Decimal(str(prior("short_stop_percent", body.stop_percent))))
+                   else prior("opposite_orb_stop_enabled", body.stop_mode == "ORB_HIGH_LOW")
+                   if "stop_mode" not in supplied else body.stop_mode == "ORB_HIGH_LOW")
+    def directional_stop(field, value):
+        if value is not None:
+            return value
+        saved_value = previous_settings.get(field)
+        if "stop_percent" in supplied or saved_value is None:
+            return body.stop_percent
+        return Decimal(str(saved_value))
+    long_stop = directional_stop("long_stop_percent", body.long_stop_percent)
+    short_stop = directional_stop("short_stop_percent", body.short_stop_percent)
     trailing_enabled = (body.trailing_stop_enabled if body.trailing_stop_enabled is not None
                         else bool(prior("trailing_stop_enabled", False)))
     trail_stage_enabled = (body.trail_stage_enabled if body.trail_stage_enabled is not None

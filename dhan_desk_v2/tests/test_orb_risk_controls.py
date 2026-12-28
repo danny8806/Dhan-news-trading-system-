@@ -355,3 +355,199 @@ def test_slow_candle_read_cannot_delay_eod_exit():
     finally:
         release.set()
         runtime.stop()
+
+
+@pytest.mark.parametrize("minutes", [1, 2])
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+@pytest.mark.parametrize("size_mode", ["QUANTITY", "CAPITAL"])
+@pytest.mark.parametrize("trigger", ["SIGNAL_DIRECTION", "FIRST_CROSS_ANY_DIRECTION"])
+@pytest.mark.parametrize("mode", [
+    "OFF", "FIXED", "OPPOSITE", "TRAIL", "STAGED", "BREAKEVEN", "TARGET", "COMBINED",
+])
+def test_settings_execution_matrix(minutes, side, size_mode, trigger, mode):
+    long = side == "LONG"
+    opposite = "SHORT" if long else "LONG"
+    entry = Decimal("102.50" if long else "97.50")
+    now = [datetime(2026, 12, 18, 9, 18, tzinfo=IST)]
+    flags = {
+        "fixed_stop_enabled": mode in {"FIXED", "COMBINED"},
+        "opposite_orb_stop_enabled": mode in {"OPPOSITE", "COMBINED"},
+        "trailing_stop_enabled": mode in {"TRAIL", "STAGED", "COMBINED"},
+        "trail_stage_enabled": mode in {"STAGED", "COMBINED"},
+        "break_even_enabled": mode in {"BREAKEVEN", "COMBINED"},
+        "target_enabled": mode in {"TARGET", "COMBINED"},
+    }
+    settings = DeskSettings(orb_minutes=minutes, trailing_candle_minutes=1,
+        size_mode=size_mode, quantity=7, capital_per_stock=Decimal("100000"),
+        trigger_mode=trigger, eod_time="15:17", long_stop_percent=Decimal("1.25"),
+        short_stop_percent=Decimal("1.50"), long_trail_percent=Decimal("1.25"),
+        short_trail_percent=Decimal("1.50"), long_trail_stage2_percent=Decimal("0.50"),
+        short_trail_stage2_percent=Decimal("0.75"),
+        target_percent=Decimal("2.25" if mode == "TARGET" else "10"), **flags)
+    store, broker = Store(), Broker()
+    candles = payload(5)
+    close = 105 if long else 95
+    for name, val in (("open", close), ("high", close + 1), ("low", close - 1), ("close", close)):
+        candles[name][3] = val
+    for name, val in (("open", 100), ("high", 102), ("low", 98), ("close", 100)):
+        for i in range(minutes):
+            candles[name][i] = val
+    opening = extract_opening_range(candles, DAY, now[0], minutes)
+    runtime = DhanExecutionRuntime(broker=broker, store=store,
+        readiness=lambda: dict.fromkeys(("dhan_authenticated", "ledger_healthy",
+            "mapping_fresh", "opening_candle_complete", "live_switch"), True),
+        settings=lambda: settings, clock=lambda: now[0],
+        candle_fetcher=lambda *_args, **_kwargs: candles)
+    signal = side if trigger == "SIGNAL_DIRECTION" else opposite
+    runtime.load_session(DAY, [{"symbol":"ABC","direction":signal}],
+        {"ABC":{"security_id":"101","tick_size":"0.05"}}, {"ABC":opening})
+    def tick(price):
+        stamp = now[0].astimezone(timezone.utc)
+        return runtime.on_tick(Tick("101", float(price), stamp, 1, stamp))
+    try:
+        tick(100)
+        assert tick(entry)[0]["status"] == "ACKNOWLEDGED"
+        qty = 7 if size_mode == "QUANTITY" else 975 if long else 1025
+        assert [(row["direction"], row["quantity"]) for row in broker.calls] == [(side, qty)]
+        runtime.confirm_fill(intent_id="entry", position_id="pos", session_date=DAY,
+            symbol="ABC", security_id="101", direction=side, quantity=qty,
+            average_fill=entry, opening_high=opening["high"], opening_low=opening["low"])
+        now[0] = now[0].replace(minute=19, second=3)
+        runtime.on_timer()
+        position = runtime._positions["ABC"]
+        if mode == "OFF":
+            assert position.stop_price is None and position.target_price is None
+            assert tick(80 if long else 120) == []
+            now[0] = now[0].replace(hour=15, minute=16, second=59)
+            assert runtime.on_timer() == []
+            now[0] += timedelta(seconds=1)
+            result = runtime.on_timer()
+            reason = "EOD"
+        elif mode == "TARGET":
+            price = Decimal("104.85" if long else "95.30")
+            assert position.stop_price is None and position.target_price == price
+            result, reason = tick(price), "TARGET"
+        else:
+            prices = {"FIXED": ("101.25","98.95"), "OPPOSITE": ("98","102"),
+                      "TRAIL": ("103.70","96.40"), "STAGED": ("104.50","95.70"),
+                      "BREAKEVEN": ("102.50","97.50"), "COMBINED": ("104.50","95.70")}
+            price = Decimal(prices[mode][not long])
+            assert position.stop_price == price
+            assert len(broker.calls) == 1
+            result, reason = tick(price), "STOP_LOSS"
+        assert result[0]["reason"] == reason
+        assert [(row["direction"], row["quantity"]) for row in broker.calls] == [
+            (side, qty), (opposite, qty)]
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.parametrize("minutes, cutoff", [(1,17), (2,17), (2,18)])
+def test_entry_cutoff_uses_saved_exit_time_even_for_delayed_tick(minutes, cutoff):
+    now = datetime(2026, 12, 18, 9, cutoff, tzinfo=IST)
+    broker = Broker()
+    runtime = DhanExecutionRuntime(broker=broker, store=Store(),
+        readiness=lambda: dict.fromkeys(("dhan_authenticated", "mapping_fresh",
+            "opening_candle_complete", "live_switch"), True),
+        settings=lambda: DeskSettings(orb_minutes=minutes, eod_time=f"09:{cutoff}"),
+        clock=lambda: now)
+    runtime.load_session(DAY, [{"symbol":"ABC","direction":"LONG"}],
+        {"ABC":{"security_id":"101"}}, {"ABC":{"high":102,"low":98,"minutes":minutes}})
+    stamp = now.astimezone(timezone.utc)
+    before = stamp - timedelta(seconds=1)
+    runtime.on_tick(Tick("101", 100, before, 1, stamp))
+    assert runtime.on_tick(Tick("101", 103, before, 1, stamp)) == []
+    assert runtime.on_tick(Tick("101", 100, stamp, 1, stamp)) == []
+    assert runtime.on_tick(Tick("101", 103, stamp, 1, stamp)) == []
+    assert not broker.calls
+    runtime.stop()
+
+
+def test_conflicting_duplicate_candle_is_not_used_to_update_stop():
+    feed = payload(4)
+    for key, values in feed.items():
+        values.append(values[1] + (5 if key == "high" else 0))
+    now = datetime(2026, 12, 18, 9, 19, 3, tzinfo=IST)
+    bars = extract_closed_candles(feed, DAY, now, 2)
+    assert [bar["start"] for bar in bars] == ["2026-12-18T09:17:00+05:30"]
+
+
+@pytest.mark.parametrize("change", ["cutoff", "settings"])
+def test_queued_entry_is_revalidated_before_broker_send(change, monkeypatch):
+    monkeypatch.setenv("DHAN_ORDER_WORKERS", "1")
+    now = [datetime(2026, 12, 18, 9, 19, tzinfo=IST)]
+    settings = [DeskSettings(orb_minutes=2, eod_time="09:20")]
+    broker = Broker()
+    states = []
+    class TrackingStore(Store):
+        def update_intent(self, intent_id, status, detail):
+            states.append((status, detail))
+    runtime = DhanExecutionRuntime(broker=broker, store=TrackingStore(),
+        readiness=lambda: dict.fromkeys(("dhan_authenticated", "mapping_fresh",
+            "opening_candle_complete", "live_switch"), True),
+        settings=lambda: settings[0], clock=lambda: now[0], async_orders=True)
+    release = Event()
+    runtime._order_pool.submit(release.wait, 5)
+    try:
+        runtime.load_session(DAY, [{"symbol":"ABC","direction":"LONG"}],
+            {"ABC":{"security_id":"101"}}, {"ABC":{"high":102,"low":98,"minutes":2}})
+        stamp = now[0].astimezone(timezone.utc)
+        runtime.on_tick(Tick("101", 100, stamp, 1, stamp))
+        assert runtime.on_tick(Tick("101", 103, stamp, 1, stamp))[0]["status"] == "QUEUED"
+        if change == "cutoff":
+            now[0] = now[0].replace(minute=20)
+        else:
+            settings[0] = replace(settings[0], quantity=99)
+            runtime.invalidate_settings_cache()
+        release.set()
+        runtime._order_pool.submit(lambda: None).result(timeout=3)
+        assert [status for status, _ in states] == ["BLOCKED_BEFORE_SEND"]
+        assert not broker.calls
+    finally:
+        release.set()
+        runtime.stop()
+
+
+def test_saved_position_policy_protects_exit_when_global_settings_cannot_load():
+    now = datetime(2026, 12, 18, 9, 20, tzinfo=IST)
+    broker, store = Broker(), Store()
+    def offline_settings():
+        raise RuntimeError("settings unavailable")
+    runtime = DhanExecutionRuntime(broker=broker, store=store,
+        readiness=lambda: {"dhan_authenticated":True, "ledger_healthy":True},
+        settings=lambda: DeskSettings(fixed_stop_enabled=True), clock=lambda: now)
+    runtime.load_session(DAY, [], {"ABC":{"security_id":"101"}})
+    runtime.confirm_fill(intent_id="entry", position_id="pos", session_date=DAY,
+        symbol="ABC", security_id="101", direction="LONG", quantity=1,
+        average_fill=Decimal("100"), opening_high=Decimal("102"), opening_low=Decimal("98"))
+    runtime.settings_provider = offline_settings
+    runtime.invalidate_settings_cache()
+    try:
+        stamp = now.astimezone(timezone.utc)
+        exit_result = runtime.on_tick(Tick("101", 98, stamp, 1, stamp))
+        assert exit_result[0]["reason"] == "STOP_LOSS"
+        assert [(row["direction"],row["quantity"]) for row in broker.calls] == [("SHORT",1)]
+    finally:
+        runtime.stop()
+
+
+def test_legacy_position_with_1520_exit_is_managed_at_1517():
+    opening = datetime(2026, 12, 18, 9, 20, tzinfo=IST)
+    now = [opening]
+    store = Store()
+    runtime = DhanExecutionRuntime(broker=Broker(), store=store,
+        readiness=lambda: {"dhan_authenticated":True, "ledger_healthy":True},
+        settings=lambda: DeskSettings(), clock=lambda: now[0])
+    runtime.load_session(DAY, [], {"ABC":{"security_id":"101"}})
+    current = runtime.confirm_fill(intent_id="entry", position_id="pos", session_date=DAY,
+        symbol="ABC", security_id="101", direction="LONG", quantity=1,
+        average_fill=Decimal("100"), opening_high=Decimal("102"), opening_low=Decimal("98"))
+    store.positions = [replace(current, risk_settings={**current.risk_settings, "eod_time":"15:20"})]
+    runtime.refresh_positions()
+    try:
+        now[0] = opening.replace(hour=15, minute=16, second=59)
+        assert runtime.on_timer() == []
+        now[0] += timedelta(seconds=1)
+        assert runtime.on_timer()[0]["reason"] == "EOD"
+    finally:
+        runtime.stop()

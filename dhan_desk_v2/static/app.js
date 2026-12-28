@@ -33,7 +33,7 @@ const PENDING_ORDER_STATUSES = new Set([
 const MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const MAX_CSV_BYTES = 64 * 1024;
 const SYMBOL_PATTERN = /^[A-Z0-9&_-]{1,30}$/;
-const EOD_PATTERN = /^(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:[0-2][0-9]|15:30)$/;
+const EOD_PATTERN = /^(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:(?:0[0-9]|1[0-7]))$/;
 const POLL_INTERVAL_MS = 5000;
 const READINESS_ICONS = {
   ready: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v5.5c0 4.4 3 8.1 7.5 9.5 4.5-1.4 7.5-5.1 7.5-9.5V6L12 3Z"/><path d="m8.5 12 2.4 2.4 4.6-4.8"/></svg>',
@@ -668,8 +668,8 @@ function validateSettingsValues(values) {
   if (![0, 1, 2, 3, 5].includes(Number(values.trailing_candle_minutes))) return { ok: false, message: "Choose a valid trailing candle interval" };
   const numericSettings = [
     ["long_stop_percent", .1, 20], ["short_stop_percent", .1, 20],
-    ["long_trail_percent", .5, 2], ["short_trail_percent", .5, 2],
-    ["long_trail_stage2_percent", .5, 2], ["short_trail_stage2_percent", .5, 2],
+    ["long_trail_percent", .1, 20], ["short_trail_percent", .1, 20],
+    ["long_trail_stage2_percent", .1, 20], ["short_trail_stage2_percent", .1, 20],
     ["trail_activation_percent", 0, 20], ["trail_stage2_activation_percent", .1, 20],
     ["break_even_percent", .1, 20], ["target_percent", .1, 20]
   ];
@@ -687,7 +687,7 @@ function validateSettingsValues(values) {
   }
   if (values.trail_reference !== "CLOSE") return { ok: false, message: "Trailing uses completed candle closes" };
   if (!EOD_PATTERN.test(String(values.eod_time ?? ""))) {
-    return { ok: false, message: "eod_time must be between 09:17 and 15:30 IST" };
+    return { ok: false, message: "Exit time must be between 09:17 and 15:17 IST" };
   }
   return {
     ok: true,
@@ -741,7 +741,7 @@ function hydrateSettingsForm(saved) {
   $("shortTrailStage2Percent").value = String(saved.short_trail_stage2_percent ?? "0.5");
   $("trailActivationPercent").value = String(saved.trail_activation_percent ?? "0");
   $("trailStage2ActivationPercent").value = String(saved.trail_stage2_activation_percent ?? "1");
-  $("trailReference").value = String(saved.trail_reference || "HIGH_LOW");
+  $("trailReference").value = "CLOSE";
   $("breakEvenEnabled").checked = Boolean(saved.break_even_enabled);
   $("breakEvenPercent").value = String(saved.break_even_percent ?? "1");
   $("targetEnabled").checked = Boolean(saved.target_enabled);

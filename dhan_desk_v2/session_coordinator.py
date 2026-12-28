@@ -17,6 +17,8 @@ from dhan_desk_v2.nse_calendar import is_regular_session
 IST=ZoneInfo("Asia/Kolkata")
 logger=logging.getLogger(__name__)
 MAX_TICK_FUTURE_SKEW_SECONDS=5.0
+QUOTE_CUTOFF = time(15, 30)
+QUOTE_WINDOW = "09:15–15:30 IST"
 
 
 def _configured_stale_seconds() -> float:
@@ -187,7 +189,7 @@ class DhanSessionCoordinator:
                       error=exc, retry_count=0, final_outcome="IGNORED_INVALID_TIMESTAMP")
             return
         if (exchange_at.date()!=day or not is_regular_session(exchange_at.date()) or
-                not time(9,15)<=exchange_at.time()<time(15,0)):
+                not time(9,15)<=exchange_at.time()<QUOTE_CUTOFF):
             return
         symbol=self._mapping_by_id.get(str(raw_security_id))
         if symbol is None or getattr(tick,"received_at",None) is None:
@@ -369,7 +371,7 @@ class DhanSessionCoordinator:
                 age=None
         return {"state":self.feed_state,"subscribed_symbols":len(mapping),
                 "mapped_at":None if day is None else day.isoformat(),
-                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":"09:15–15:00 IST",
+                "feed_starts_when":"EXACT_MAPPING_READY","ticks_accepted":QUOTE_WINDOW,
                 "opening_candle_ready_after":f"09:{15 + self._orb_minutes():02d} IST",
                 "last_tick":None if last_tick is None else last_tick.isoformat(),
                 "last_tick_age_seconds":age,"stale_ticks":self.stale_ticks,

@@ -28,8 +28,8 @@ ORIGIN = "https://desk.example"
     ("stop_mode", "OFF"), ("stop_mode", "ORB_HIGH_LOW"), ("stop_mode", "PERCENT"),
     ("stop_percent", Decimal("0.1")), ("stop_percent", Decimal("20")),
     ("eod_time", "09:17"), ("eod_time", "09:59"), ("eod_time", "10:00"),
-    ("eod_time", "14:59"), ("eod_time", "15:00"), ("eod_time", "15:29"),
-    ("eod_time", "15:30"),
+    ("eod_time", "14:59"), ("eod_time", "15:00"), ("eod_time", "15:16"),
+    ("eod_time", "15:17"),
 ])
 def test_settings_validation_accepts_boundaries(field, value):
     settings = DeskSettings(**{field: value}).validate()
@@ -46,7 +46,7 @@ def test_settings_validation_accepts_boundaries(field, value):
     ("stop_percent", Decimal("0.09")), ("stop_percent", Decimal("20.01")),
     ("stop_percent", Decimal("NaN")), ("stop_percent", Decimal("Infinity")),
     ("stop_percent", Decimal("0")), ("stop_percent", Decimal("-1")),
-    ("eod_time", "09:16"), ("eod_time", "09:60"), ("eod_time", "15:31"),
+    ("eod_time", "09:16"), ("eod_time", "09:60"), ("eod_time", "15:18"), ("eod_time", "15:30"),
     ("eod_time", "16:00"), ("eod_time", "9:17"), ("eod_time", "10:60"),
     ("eod_time", "25:00"), ("eod_time", ""), ("eod_time", "15:00:00"),
 ])
@@ -322,7 +322,7 @@ def test_runtime_settings_cache_invalidates_and_api_save_is_strict(monkeypatch):
         assert spy.invalidations == 2
         maxed = {**boundary, "quantity": 100000,
                  "capital_per_stock": "999999999.99", "stop_percent": "20",
-                 "eod_time": "15:30"}
+                 "eod_time": "15:17"}
         assert client.put("/api/settings", headers=origin_headers,
                           json=maxed).status_code == 200
         assert spy.invalidations == 3
@@ -337,7 +337,7 @@ def test_runtime_settings_cache_invalidates_and_api_save_is_strict(monkeypatch):
             {**valid, "trigger_mode": "BAD"}, {**valid, "stop_mode": "BAD"},
             {**valid, "stop_percent": "0.09"}, {**valid, "stop_percent": "20.01"},
             {**valid, "stop_percent": "NaN"}, {**valid, "eod_time": "09:16"},
-            {**valid, "eod_time": "15:31"}, {**valid, "eod_time": ""},
+            {**valid, "eod_time": "15:18"}, {**valid, "eod_time": ""},
         ]
         for payload in invalid_payloads:
             response = client.put("/api/settings", headers=origin_headers,

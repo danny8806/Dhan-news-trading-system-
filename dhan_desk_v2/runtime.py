@@ -13,7 +13,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from dhan_desk_v2.domain import DeskSettings, orb_cross, quantity_for
+from dhan_desk_v2.domain import DeskSettings, compatible_exit_time, orb_cross, quantity_for
 from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.opening_range import extract_closed_candles
 from dhan_desk_v2.dhan_api import DhanOrderRejectedError
@@ -268,13 +268,28 @@ class DhanExecutionRuntime:
     def _intent_id(self, kind:str, session:date, key:str) -> str:
         return hashlib.sha256(f"dhan-desk-v2:{session}:{kind}:{key}".encode()).hexdigest()
 
+    @staticmethod
+    def _in_entry_window(at: datetime, session: date, settings: DeskSettings) -> bool:
+        opening = datetime.combine(session, time(9, 15), IST)
+        start = opening + timedelta(minutes=settings.orb_minutes)
+        cutoff = min(ENTRY_WINDOW_END, time.fromisoformat(settings.eod_time))
+        return at.date() == session and start.time() <= at.time() < cutoff
+
+    @staticmethod
+    def _settings_snapshot(settings: DeskSettings) -> dict:
+        snapshot = {}
+        for item in fields(DeskSettings):
+            value = getattr(settings, item.name)
+            snapshot[item.name] = str(value) if isinstance(value, Decimal) else value
+        return snapshot
+
     def _dispatch(self, *, kind:str, session:date, symbol:str, security_id:str,
                   direction:str, quantity:int, position_id:str|None=None,
-                  reason:str|None=None) -> dict:
+                  reason:str|None=None, entry_context:dict|None=None) -> dict:
         if self._order_pool is None:
             return self._submit(kind=kind, session=session, symbol=symbol,
                 security_id=security_id, direction=direction, quantity=quantity,
-                position_id=position_id, reason=reason)
+                position_id=position_id, reason=reason, entry_context=entry_context)
         intent_id=self._intent_id(kind,session,position_id or symbol)
         if self._closed.is_set():
             log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
@@ -299,7 +314,8 @@ class DhanExecutionRuntime:
         try:
             future=self._order_pool.submit(self._submit, kind=kind, session=session,
                 symbol=symbol, security_id=security_id, direction=direction,
-                quantity=quantity, position_id=position_id, reason=reason)
+                quantity=quantity, position_id=position_id, reason=reason,
+                entry_context=entry_context)
         except Exception as exc:
             with self._guard:
                 self._inflight.discard(intent_id)
@@ -359,13 +375,15 @@ class DhanExecutionRuntime:
 
     def _submit(self, *, kind:str, session:date, symbol:str, security_id:str,
                 direction:str, quantity:int, position_id:str|None=None,
-                reason:str|None=None) -> dict:
+                reason:str|None=None, entry_context:dict|None=None) -> dict:
         intent_id=self._intent_id(kind,session,position_id or symbol)
         correlation_id="dd2"+intent_id[:27]
         record={"intent_id":intent_id,"correlation_id":correlation_id,
             "intent_type":kind,"session_date":session.isoformat(),"symbol":symbol,
             "security_id":security_id,"direction":direction,"quantity":quantity,
             "position_id":position_id,"status":"RESERVED","reason":reason}
+        if entry_context is not None:
+            record["entry_context"] = entry_context
         if not self.store.reserve_intent(record):
             log_event(logger, logging.INFO, "dhan.order", symbol=symbol,
                       stage="order_reserve", retry_count=0,
@@ -396,15 +414,42 @@ class DhanExecutionRuntime:
                       final_outcome="BLOCKED_BEFORE_SEND", intent_type=kind)
             return {"status":"BLOCKED","intent_id":intent_id}
         attempts=ENTRY_MAX_ATTEMPTS if kind=="ENTRY" else EXIT_MAX_ATTEMPTS
-        self.store.update_intent(intent_id,"SUBMITTING",{"attempt":1})
         for attempt in range(1, attempts + 1):
+            if entry_context is not None:
+                try:
+                    with self._guard:
+                        settings = self._settings()
+                        mapping = self._mappings.get(symbol) or {}
+                        orb = self._ranges.get(symbol) or {}
+                        allowed = (not self._closed.is_set()
+                            and getattr(self, "_session_date", None) == session
+                            and self._in_entry_window(self.clock().astimezone(IST), session, settings)
+                            and str(mapping.get("security_id")).strip() == security_id
+                            and self._signals.get(symbol, {}).get("direction") == entry_context["signal"]
+                            and str(orb.get("high")) == entry_context["opening_high"]
+                            and str(orb.get("low")) == entry_context["opening_low"]
+                            and self._settings_snapshot(settings) == entry_context["settings"])
+                    if allowed and attempt > 1:
+                        latest = self.readiness()
+                        symbol_checks = latest.get("symbol_readiness", {}).get(symbol, {})
+                        allowed = self._all_passed({**latest, **symbol_checks}, REQUIRED_ENTRY_GATES)
+                except Exception as exc:
+                    log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
+                        stage="entry_policy_recheck", error=exc, retry_count=attempt - 1,
+                        final_outcome="BLOCKED_BEFORE_SEND")
+                    allowed = False
+                if not allowed:
+                    self.store.update_intent(intent_id, "BLOCKED_BEFORE_SEND",
+                        {"reason": "entry_window_or_settings_changed"})
+                    return {"status": "BLOCKED", "intent_id": intent_id,
+                            "reason": "entry_window_or_settings_changed"}
+            self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt})
             try:
                 result=self.broker.market_order(security_id=security_id,direction=direction,
                     quantity=quantity,correlation_id=correlation_id)
             except DhanOrderRejectedError as exc:
                 if attempt < attempts:
                     self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
-                    self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
                     log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
                               stage="broker_order", error=exc, retry_count=attempt,
                               final_outcome="REJECTED_RETRY", intent_type=kind)
@@ -431,7 +476,6 @@ class DhanExecutionRuntime:
             if status in {"REJECTED", "FAILED"}:
                 if attempt < attempts:
                     self.store.update_intent(intent_id,"REJECTED",{"attempt":attempt,"retrying":True})
-                    self.store.update_intent(intent_id,"SUBMITTING",{"attempt":attempt + 1})
                     log_event(logger, logging.WARNING, "dhan.order", symbol=symbol,
                               stage="broker_order", error="BrokerRejected", retry_count=attempt,
                               final_outcome="REJECTED_RETRY", intent_type=kind)
@@ -462,15 +506,20 @@ class DhanExecutionRuntime:
         with self._guard:
             return self._mapping_by_id.get(raw, raw)
 
-    @staticmethod
-    def _position_settings(position: Position, current: DeskSettings) -> DeskSettings:
+    def _position_settings(self, position: Position) -> DeskSettings:
         """Use the fill-time settings snapshot; legacy positions use current settings."""
-        if not position.risk_settings:
+        if position.risk_settings:
+            return self._snapshot_settings(position.risk_settings, DeskSettings())
+        return self._settings()
+
+    @staticmethod
+    def _snapshot_settings(snapshot: dict, current: DeskSettings) -> DeskSettings:
+        if not snapshot:
             return current
         values = {}
         for item in fields(DeskSettings):
-            if item.name in position.risk_settings:
-                raw = position.risk_settings[item.name]
+            if item.name in snapshot:
+                raw = snapshot[item.name]
                 if item.name in {"capital_per_stock", "stop_percent", "long_stop_percent",
                         "short_stop_percent", "long_trail_percent", "short_trail_percent",
                         "long_trail_stage2_percent", "short_trail_stage2_percent",
@@ -480,6 +529,7 @@ class DhanExecutionRuntime:
                 values[item.name] = raw
             else:
                 values[item.name] = getattr(current, item.name)
+        values["eod_time"] = compatible_exit_time(values["eod_time"])
         return DeskSettings(**values).validate()
 
     @staticmethod
@@ -505,18 +555,12 @@ class DhanExecutionRuntime:
         if not callable(self.candle_fetcher):
             return []
         with self._guard:
-            try:
-                global_settings = self._settings()
-            except Exception as exc:
-                log_event(logger, logging.ERROR, "dhan.trailing", stage="settings_read",
-                          error=exc, retry_count=0, final_outcome="FETCH_SKIPPED")
-                return []
             active = []
             for position in self._positions.values():
                 if not position.quantity:
                     continue
                 try:
-                    config = self._position_settings(position, global_settings)
+                    config = self._position_settings(position)
                 except Exception as exc:
                     log_event(logger, logging.ERROR, "dhan.trailing", symbol=position.symbol,
                               stage="position_settings", error=exc, retry_count=0,
@@ -570,6 +614,8 @@ class DhanExecutionRuntime:
                         live = self._positions.get(position.symbol)
                         if live != position:
                             break
+                        stored_tick = ({"tick_size": live.risk_settings["tick_size"]}
+                            if "tick_size" in live.risk_settings else self._mappings.get(position.symbol))
                         state = update_from_completed_candle(
                             direction=live.direction, fill=live.average_fill,
                             current_stop=live.stop_price,
@@ -577,7 +623,7 @@ class DhanExecutionRuntime:
                             trail_stage=live.trail_stage,
                             high=candle["high"], low=candle["low"], close=candle["close"],
                             settings=config,
-                            tick_size=self._tick_size(self._mappings.get(position.symbol)))
+                            tick_size=self._tick_size(stored_tick))
                         updated = replace(live, stop_price=state.stop_price,
                             favorable_extreme=state.favorable_extreme,
                             trail_stage=state.trail_stage,
@@ -686,19 +732,19 @@ class DhanExecutionRuntime:
                 self._last_tick_meta[symbol]=(generation,received_dt)
                 signal=self._signals.get(symbol)
                 orb=self._ranges.get(symbol)
-                settings=self._settings()
                 position=self._positions.get(symbol)
                 market_at = getattr(tick, "exchange_time", None)
                 if not isinstance(market_at, datetime):
                     market_at = now
                 market_at = market_at.astimezone(IST) if market_at.tzinfo else market_at.replace(tzinfo=timezone.utc).astimezone(IST)
                 has_open_position=bool(position and position.quantity)
-                active_settings = settings
-                entry_start = (datetime.combine(market_at.date(), time(9, 15), IST)
-                               + timedelta(minutes=settings.orb_minutes)).time()
-                if (signal and orb and int(orb.get("minutes", 1)) == settings.orb_minutes
-                        and not has_open_position and previous is not None
-                        and entry_start<=market_at.time()<ENTRY_WINDOW_END):
+                if signal and orb and not has_open_position and previous is not None:
+                    settings = self._settings()
+                else:
+                    settings = None
+                if (settings is not None and int(orb.get("minutes", 1)) == settings.orb_minutes
+                        and self._in_entry_window(market_at, self._session_date, settings)
+                        and self._in_entry_window(now, self._session_date, settings)):
                     direction=orb_cross(previous=previous,current=current,
                         high=Decimal(str(orb["high"])),low=Decimal(str(orb["low"])),
                         signal_direction=signal["direction"],trigger_mode=settings.trigger_mode)
@@ -707,13 +753,17 @@ class DhanExecutionRuntime:
                         if quantity>0:
                             entry_candidate={"session":self._session_date,"symbol":symbol,
                                 "security_id":str(tick.security_id),"direction":direction,
-                                "quantity":quantity}
+                                "quantity":quantity,
+                                "entry_context":{"settings": self._settings_snapshot(settings),
+                                    "opening_high": str(orb["high"]), "opening_low": str(orb["low"]),
+                                    "signal": signal["direction"],
+                                    "tick_size": str(self._tick_size(self._mappings.get(symbol)))}}
                 for pos in self._positions.values():
                     if pos.symbol!=symbol or not pos.quantity:
                         continue
                     should_exit=False
                     reason=""
-                    position_settings = self._position_settings(pos, active_settings)
+                    position_settings = self._position_settings(pos)
                     pos = self._positions.get(symbol, pos)
                     triggered = exit_reason(direction=pos.direction, price=current,
                         stop=pos.stop_price, target=pos.target_price)
@@ -763,7 +813,8 @@ class DhanExecutionRuntime:
         try:
             with self._guard:
                 positions=list(self._positions.values())
-                default_settings = self._settings() if positions else None
+                if positions and all(not pos.risk_settings for pos in positions):
+                    self._settings()
         except Exception as exc:
             log_event(logger, logging.ERROR, "dhan.timer", stage="eod_timer",
                       error=exc, retry_count=0, final_outcome="ISOLATED")
@@ -773,7 +824,8 @@ class DhanExecutionRuntime:
             if not pos.quantity:
                 continue
             try:
-                position_settings = self._position_settings(pos, default_settings)
+                with self._guard:
+                    position_settings = self._position_settings(pos)
                 if now.time() < time.fromisoformat(position_settings.eod_time):
                     continue
                 result=self._dispatch(kind="EXIT",session=pos.session_date,symbol=pos.symbol,
@@ -835,17 +887,19 @@ class DhanExecutionRuntime:
     def confirm_fill(self, *, intent_id:str, position_id:str, session_date:date,
                      symbol:str, security_id:str, direction:str, quantity:int,
                      average_fill:Decimal, opening_high:Decimal, opening_low:Decimal,
-                     intent_status:str = "FILLED", intent_detail:dict | None = None) -> Position:
+                     intent_status:str = "FILLED", intent_detail:dict | None = None,
+                     entry_context:dict | None = None) -> Position:
         with self._guard:
             return self._confirm_fill(intent_id=intent_id, position_id=position_id,
                 session_date=session_date, symbol=symbol, security_id=security_id,
                 direction=direction, quantity=quantity, average_fill=average_fill,
                 opening_high=opening_high, opening_low=opening_low,
-                intent_status=intent_status, intent_detail=intent_detail)
+                intent_status=intent_status, intent_detail=intent_detail,
+                entry_context=entry_context)
 
     def _confirm_fill(self, *, intent_id, position_id, session_date, symbol,
                       security_id, direction, quantity, average_fill, opening_high,
-                      opening_low, intent_status, intent_detail) -> Position:
+                      opening_low, intent_status, intent_detail, entry_context) -> Position:
         def positive_finite(value) -> Decimal | None:
             try:
                 parsed = (value if isinstance(value, Decimal)
@@ -864,9 +918,13 @@ class DhanExecutionRuntime:
         previous = self._positions.get(symbol)
         if previous is not None and previous.position_id != position_id:
             previous = None
-        settings = (self._position_settings(previous, self._settings())
-                    if previous is not None else self._settings())
-        mapping = self._mappings.get(symbol, {})
+        entry_context = entry_context or {}
+        saved_policy = (previous.risk_settings if previous is not None
+                        else entry_context.get("settings")) or {}
+        defaults = DeskSettings() if saved_policy else self._settings()
+        settings = self._snapshot_settings(saved_policy, defaults)
+        tick = saved_policy.get("tick_size") or entry_context.get("tick_size")
+        mapping = {"tick_size": tick} if tick is not None else self._mappings.get(symbol, {})
         tick_size = self._tick_size(mapping)
         fixed_enabled = (settings.fixed_stop_enabled if settings.fixed_stop_enabled is not None
                          else settings.stop_mode == "PERCENT")
@@ -877,10 +935,8 @@ class DhanExecutionRuntime:
         target = (percentage_target(direction=direction, fill=fill,
                    percent=settings.target_percent, tick_size=tick_size)
                   if settings.target_enabled else None)
-        snapshot = {}
-        for item in fields(DeskSettings):
-            value = getattr(settings, item.name)
-            snapshot[item.name] = str(value) if isinstance(value, Decimal) else value
+        snapshot = self._settings_snapshot(settings)
+        snapshot["tick_size"] = str(tick_size)
         snapshot["fixed_stop_enabled"] = fixed_enabled
         snapshot["opposite_orb_stop_enabled"] = orb_enabled
         now = self.clock().astimezone(IST)

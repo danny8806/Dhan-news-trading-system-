@@ -27,7 +27,7 @@ class Api:
     def feed_token(self): return "fixture-token"
 
 
-def test_danny_market_tick_window_is_applied_to_dhan_ticks():
+def test_dhan_ticks_reach_position_protection_after_1500_until_market_close():
     day=date(2026,12,18)
     ledger=Ledger()
     received=[]
@@ -42,13 +42,15 @@ def test_danny_market_tick_window_is_applied_to_dhan_ticks():
         datetime(2026,12,18,9,15,tzinfo=ist).astimezone(timezone.utc),
         datetime(2026,12,18,14,59,59,tzinfo=ist).astimezone(timezone.utc),
         datetime(2026,12,18,15,0,tzinfo=ist).astimezone(timezone.utc),
+        datetime(2026,12,18,15,16,59,tzinfo=ist).astimezone(timezone.utc),
+        datetime(2026,12,18,15,30,tzinfo=ist).astimezone(timezone.utc),
         datetime(2026,12,17,11,0,tzinfo=ist).astimezone(timezone.utc),
     ]
     for stamp in stamps:
         coordinator.on_tick(Tick("12345",100.0,stamp,generation=1,
                                  received_at=datetime.now(timezone.utc)))
-    assert len(received)==2
-    assert [row.exchange_time for row in received]==stamps[1:3]
+    assert len(received)==4
+    assert [row.exchange_time for row in received]==stamps[1:5]
     assert ledger.saved==[]
 
 

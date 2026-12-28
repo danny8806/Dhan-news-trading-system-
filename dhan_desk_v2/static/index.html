@@ -240,7 +240,7 @@
                   </div>
                   <div class="field hidden" id="capitalWrap">
                     <label for="capital">Capital per stock (₹)</label>
-                    <input id="capital" type="number" min="1" step="1" value="100000" inputmode="decimal" required>
+                    <input id="capital" type="number" min="0" step="any" value="100000" inputmode="decimal" required>
                   </div>
                   <div class="field field-full">
                     <label for="triggerMode">ORB trigger</label>
@@ -271,11 +271,11 @@
                   </div>
                   <div class="field">
                     <label for="longStopPercent">LONG fixed SL %</label>
-                    <input id="longStopPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                    <input id="longStopPercent" type="number" min="0.1" max="20" step="any" value="1">
                   </div>
                   <div class="field">
                     <label for="shortStopPercent">SHORT fixed SL %</label>
-                    <input id="shortStopPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                    <input id="shortStopPercent" type="number" min="0.1" max="20" step="any" value="1">
                   </div>
                   <div class="field">
                     <label><input id="oppositeOrbStopEnabled" type="checkbox"> Opposite ORB boundary stop</label>
@@ -285,30 +285,34 @@
                   </div>
                   <div class="field">
                     <label for="longTrailPercent">LONG trail distance %</label>
-                    <input id="longTrailPercent" type="number" min="0.5" max="2" step="0.1" value="1">
+                    <input id="longTrailPercent" type="number" min="0.1" max="20" step="any" list="trailPresets" value="1">
                   </div>
                   <div class="field">
                     <label for="shortTrailPercent">SHORT trail distance %</label>
-                    <input id="shortTrailPercent" type="number" min="0.5" max="2" step="0.1" value="1">
+                    <input id="shortTrailPercent" type="number" min="0.1" max="20" step="any" list="trailPresets" value="1">
+                    <datalist id="trailPresets">
+                      <option value="0.5"><option value="0.75"><option value="1">
+                      <option value="1.25"><option value="1.5"><option value="1.75"><option value="2">
+                    </datalist>
                   </div>
                   <div class="field">
                     <label><input id="trailStageEnabled" type="checkbox" checked> Tighten after favorable move</label>
                   </div>
                   <div class="field">
                     <label for="trailActivationPercent">Trail starts after move %</label>
-                    <input id="trailActivationPercent" type="number" min="0" max="20" step="0.1" value="0">
+                    <input id="trailActivationPercent" type="number" min="0" max="20" step="any" value="0">
                   </div>
                   <div class="field">
                     <label for="trailStage2ActivationPercent">Tighten after move %</label>
-                    <input id="trailStage2ActivationPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                    <input id="trailStage2ActivationPercent" type="number" min="0.1" max="20" step="any" value="1">
                   </div>
                   <div class="field">
                     <label for="longTrailStage2Percent">LONG tighter trail %</label>
-                    <input id="longTrailStage2Percent" type="number" min="0.5" max="2" step="0.1" value="0.5">
+                    <input id="longTrailStage2Percent" type="number" min="0.1" max="20" step="any" list="trailPresets" value="0.5">
                   </div>
                   <div class="field">
                     <label for="shortTrailStage2Percent">SHORT tighter trail %</label>
-                    <input id="shortTrailStage2Percent" type="number" min="0.5" max="2" step="0.1" value="0.5">
+                    <input id="shortTrailStage2Percent" type="number" min="0.1" max="20" step="any" list="trailPresets" value="0.5">
                   </div>
                   <div class="field">
                     <label for="trailReference">Trail reference</label>
@@ -319,18 +323,18 @@
                   </div>
                   <div class="field">
                     <label for="breakEvenPercent">Move to breakeven after %</label>
-                    <input id="breakEvenPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                    <input id="breakEvenPercent" type="number" min="0.1" max="20" step="any" value="1">
                   </div>
                   <div class="field">
                     <label><input id="targetEnabled" type="checkbox"> Percentage target</label>
                   </div>
                   <div class="field">
                     <label for="targetPercent">Target %</label>
-                    <input id="targetPercent" type="number" min="0.1" max="20" step="0.1" value="1">
+                    <input id="targetPercent" type="number" min="0.1" max="20" step="any" value="1">
                   </div>
                   <div class="field">
                     <label for="eodTime">EOD exit (IST)</label>
-                    <input id="eodTime" type="time" min="09:17" max="15:30" value="15:00" required>
+                    <input id="eodTime" type="time" min="09:17" max="15:17" value="15:00" required>
                   </div>
                 </div>
                 <div class="settings-actions">

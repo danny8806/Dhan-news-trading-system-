@@ -23,6 +23,7 @@ import dhan_desk_v2.app as service
 from dhan_desk_v2.domain import DeskSettings
 from dhan_desk_v2.instrument_map import Instrument
 from dhan_desk_v2.ledger import PostgresLedger
+from dhan_desk_v2.market_feed import Tick
 from dhan_desk_v2.runtime import DhanExecutionRuntime, Position
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -248,6 +249,59 @@ def test_local_trail_persists_across_runtime_and_ledger_restart(pg_ledger):
         position, = pg_ledger.open_positions(DAY1)
         assert position.favorable_extreme == Decimal("102")
         assert position.last_processed_candle == "2026-12-18T09:21:00+05:30"
+    finally:
+        restarted.stop()
+
+
+def test_settings_change_and_orb_replacement_do_not_change_an_acknowledged_entry(pg_ledger, monkeypatch):
+    clock = [datetime(2026, 12, 18, 9, 20, tzinfo=IST)]
+    original = DeskSettings(quantity=3, orb_minutes=2, trailing_stop_enabled=True,
+                            long_trail_percent=Decimal("1.25"), eod_time="15:15")
+    modified = DeskSettings(quantity=7, orb_minutes=1, fixed_stop_enabled=True,
+                            long_stop_percent=Decimal("6"), eod_time="14:00")
+    settings = [original]
+    mapping = {"ABC":{"security_id":"101","tick_size":"0.10"}}
+    selection = [{"symbol":"ABC","direction":"LONG"}]
+    opening = {"ABC":{"minutes":2,"high":"102","low":"98"}}
+    pg_ledger.save_selection(DAY1, selection, "entry-selection")
+    pg_ledger.save_mapping(DAY1, mapping, "entry-mapping")
+    pg_ledger.save_opening_range(DAY1, "ABC", "101", opening["ABC"])
+
+    class Broker:
+        authenticated = True
+        def market_order(self, **order):
+            assert order["quantity"] == 3
+            return {"orderId":"entry-id"}
+        def account_books(self):
+            return {"orders":[{"orderId":"entry-id","orderStatus":"TRADED"}],
+                    "positions":[{"positionId":"pos", "securityId":"101", "netQty":3,
+                                  "buyAvg":"102.50"}], "trades":[]}
+
+    broker = Broker()
+    runtime = DhanExecutionRuntime(broker=broker, store=pg_ledger, readiness=_ready,
+        settings=lambda: settings[0], clock=lambda: clock[0])
+    runtime.load_session(DAY1, selection, mapping, opening)
+    stamp = clock[0].astimezone(ZoneInfo("UTC"))
+    runtime.on_tick(Tick("101", 101, stamp, 1, stamp))
+    assert runtime.on_tick(Tick("101", 102.5, stamp, 1, stamp))[0]["status"] == "ACKNOWLEDGED"
+    settings[0] = modified
+    pg_ledger.save_opening_range(DAY1, "ABC", "101", {"minutes":1,"high":"101","low":"100"})
+    runtime.stop()
+    restarted = DhanExecutionRuntime(broker=broker, store=pg_ledger, readiness=_ready,
+        settings=lambda: settings[0], clock=lambda: clock[0])
+    restarted.load_session(DAY1, selection, {}, pg_ledger.opening_ranges(DAY1))
+    monkeypatch.setattr(service, "current_day", lambda: DAY1)
+    monkeypatch.setattr(service, "ledger", pg_ledger)
+    monkeypatch.setattr(service, "dhan", broker)
+    monkeypatch.setattr(service, "execution_runtime", restarted)
+    try:
+        service.reconcile_broker_books()
+        position, = pg_ledger.open_positions(DAY1)
+        assert (position.opening_high, position.opening_low) == (Decimal("102"),Decimal("98"))
+        assert position.stop_price == Decimal("101.30")
+        assert position.risk_settings["tick_size"] == "0.10"
+        assert position.risk_settings["orb_minutes"] == 2
+        assert position.risk_settings["eod_time"] == "15:15"
     finally:
         restarted.stop()
 
@@ -730,6 +784,34 @@ def test_real_api_dashboard_settings_and_cross_day_manual_close(pg_database_url,
         assert runtime_config.opposite_orb_stop_enabled and not runtime_config.fixed_stop_enabled
         assert runtime_config.short_trail_stage2_percent == Decimal("0.8")
         assert runtime_config.target_percent == Decimal("2.5")
+        for key, value in (
+                ("orb_minutes", 1), ("orb_minutes", 2), ("trailing_candle_minutes", 0),
+                ("trailing_candle_minutes", 1), ("trailing_candle_minutes", 2),
+                ("trailing_candle_minutes", 3), ("trailing_candle_minutes", 5),
+                ("size_mode", "QUANTITY"), ("quantity", 9), ("size_mode", "CAPITAL"),
+                ("capital_per_stock", "124567.25"), ("trigger_mode", "SIGNAL_DIRECTION"),
+                ("fixed_stop_enabled", True), ("long_stop_percent", "0.85"),
+                ("short_stop_percent", "1.25"), ("opposite_orb_stop_enabled", False),
+                ("opposite_orb_stop_enabled", True), ("long_trail_percent", "2.25"),
+                ("short_trail_percent", "1.75"), ("trail_stage_enabled", False),
+                ("long_trail_stage2_percent", "0.75"), ("short_trail_stage2_percent", "0.65"),
+                ("trail_stage_enabled", True), ("trail_activation_percent", "0.25"),
+                ("trail_stage2_activation_percent", "1.75"), ("break_even_percent", "1.25"),
+                ("target_percent", "2.75"), ("eod_time", "09:20"), ("trailing_stop_enabled", False),
+                ("break_even_enabled", False), ("target_enabled", False)):
+            response = client.put("/api/settings", headers=origin_headers, json={key: value})
+            assert response.status_code == 200, (key, response.text)
+            reloaded = client.get("/api/settings").json()
+            assert reloaded[key] == value
+            changed = {name for name in reloaded if reloaded[name] != expanded_saved[name]}
+            assert changed <= {key, "stop_mode"}, (key, changed)
+            expanded_saved = reloaded
+        dashboard = client.get("/api/state").json()
+        assert dashboard["orb_monitor"]["entry_window_end"] == "09:20"
+        response = client.put("/api/settings", headers=origin_headers, json={"stop_percent": "1.15"})
+        assert response.status_code == 200
+        common = client.get("/api/settings").json()
+        assert common["long_stop_percent"] == common["short_stop_percent"] == "1.15"
         for invalid, field in (
                 ({"quantity": 0}, "quantity"),
                 ({"quantity": 100001}, "quantity"),

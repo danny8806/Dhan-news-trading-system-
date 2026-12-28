@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 
 SYMBOL = re.compile(r"[A-Z0-9&_-]{1,30}\Z")
+EOD_TIME_PATTERN = r"(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:[0-2][0-9]|15:30)"
+DHAN_LATEST_MANAGED_EXIT = "15:17"
 # Dhan's NSE_EQ ticker socket accepts at most 500 instruments per connection.
 # There is deliberately no per-direction or ten-symbol cap.
 MAX_SELECTION_SYMBOLS = 500
@@ -91,11 +93,11 @@ class DeskSettings:
             raise ValueError("unsupported stop mode")
         if not self.stop_percent.is_finite() or not Decimal("0.1") <= self.stop_percent <= Decimal("20"):
             raise ValueError("stop_percent must be between 0.1 and 20")
-        # An EOD exit before the opening candle can complete is an operator
-        # configuration error.  Allow a short post-close grace period because
-        # the exit path is broker/API driven and must not depend on a tick.
-        if not re.fullmatch(r"(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:[0-2][0-9]|15:30)", self.eod_time):
-            raise ValueError("eod_time must be between 09:17 and 15:30 IST")
+        # Dhan's cash RMS starts at 15:20 and user exits may be rejected
+        # from 15:18. Submit app-managed exits before that transition.
+        if (not re.fullmatch(EOD_TIME_PATTERN, self.eod_time)
+                or self.eod_time > DHAN_LATEST_MANAGED_EXIT):
+            raise ValueError(f"eod_time must be between 09:17 and {DHAN_LATEST_MANAGED_EXIT} IST")
         if self.orb_minutes not in {1, 2}:
             raise ValueError("orb_minutes must be 1 or 2")
         if self.trailing_candle_minutes not in {0, 1, 2, 3, 5}:
@@ -135,6 +137,11 @@ class DeskSettings:
                     or self.short_trail_stage2_percent > self.short_trail_percent):
                 raise ValueError("stage 2 trail distance must be no wider than stage 1")
         return self
+
+
+def compatible_exit_time(value: str) -> str:
+    """Handle valid late exit times stored by older versions of the desk."""
+    return min(value, DHAN_LATEST_MANAGED_EXIT) if re.fullmatch(EOD_TIME_PATTERN, value) else value
 
 
 def orb_cross(*, previous: Decimal, current: Decimal, high: Decimal, low: Decimal,
