@@ -204,7 +204,10 @@ def load_universe() -> set[str]:
 
 def _next_login_time(now: datetime) -> datetime:
     """Schedule the next daily refresh or refresh shortly before expiry."""
-    candidates = [now.replace(hour=8, minute=0, second=0, microsecond=0)]
+    daily = now.replace(hour=8, minute=0, second=0, microsecond=0)
+    if daily <= now:
+        daily += timedelta(days=1)
+    candidates = [daily]
     if dhan is not None:
         token_expiry = getattr(dhan, "token_expiry", None)
         token_created_at = getattr(dhan, "token_created_at", None)
