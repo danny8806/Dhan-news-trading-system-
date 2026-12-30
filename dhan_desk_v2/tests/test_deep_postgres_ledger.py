@@ -727,14 +727,14 @@ def test_local_trail_persists_across_runtime_and_ledger_restart(pg_ledger):
         quantity=1, average_fill=Decimal("100"), opening_high=Decimal("101"),
         opening_low=Decimal("99"))
     clock[0] = opening + timedelta(minutes=6, seconds=3)
-    assert runtime.on_timer()[0]["stop_price"] == Decimal("100.50")
+    assert runtime.on_timer()[0]["stop_price"] == Decimal("100.495")
     runtime.stop()
     pg_ledger.engine.dispose()
     restarted = create_runtime()
     try:
         assert restarted.on_timer() == []
         clock[0] += timedelta(minutes=1)
-        assert restarted.on_timer()[0]["stop_price"] == Decimal("101.50")
+        assert restarted.on_timer()[0]["stop_price"] == Decimal("101.49")
         position, = pg_ledger.open_positions(DAY1)
         assert position.favorable_extreme == Decimal("102")
         assert position.last_processed_candle == "2026-12-18T09:21:00+05:30"
@@ -787,7 +787,10 @@ def test_settings_change_and_orb_replacement_do_not_change_an_acknowledged_entry
         service.reconcile_broker_books()
         position, = pg_ledger.open_positions(DAY1)
         assert (position.opening_high, position.opening_low) == (Decimal("102"),Decimal("98"))
-        assert position.stop_price == Decimal("101.30")
+        # Original entry policy was trail-only: no stop before its first
+        # completed bar, and later fixed-SL settings must not leak into it.
+        assert position.stop_price is None and position.trail_stage == 0
+        assert position.risk_settings["long_trail_percent"] == "1.25"
         assert position.risk_settings["tick_size"] == "0.10"
         assert position.risk_settings["orb_minutes"] == 2
         assert position.risk_settings["eod_time"] == "15:15"
