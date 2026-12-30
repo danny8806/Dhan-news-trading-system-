@@ -59,14 +59,22 @@ def update_from_completed_candle(*, direction: str, fill: Decimal,
     # Favorable movement is confirmed only by the completed candle close.
     # High/low are validated above but never advance the trailing reference.
     observed = close
-    extreme = observed if favorable_extreme is None else (
-        max(favorable_extreme, observed) if direction == "LONG" else
-        min(favorable_extreme, observed))
+    # Entry is the minimum favourable reference. A first adverse/flat close
+    # must not activate a fill-anchored percentage trail when activation is 0.
+    # Persist the best close even below an explicit activation threshold, but
+    # only a NEW close in the actual trade's profit direction may move a stop.
+    reference = fill if favorable_extreme is None else (
+        max(fill, favorable_extreme) if direction == "LONG" else
+        min(fill, favorable_extreme))
+    improved = observed > reference if direction == "LONG" else observed < reference
+    extreme = (max(reference, observed) if direction == "LONG" else
+               min(reference, observed))
     favorable_pct = ((extreme - fill) / fill * 100 if direction == "LONG" else
                      (fill - extreme) / fill * 100)
     stage = trail_stage
     candidate = None
-    if settings.trailing_stop_enabled and favorable_pct >= settings.trail_activation_percent:
+    if (settings.trailing_stop_enabled and improved
+            and favorable_pct >= settings.trail_activation_percent):
         stage = (2 if settings.trail_stage_enabled and
                  favorable_pct >= settings.trail_stage2_activation_percent else 1)
         if stage == 2:
@@ -77,7 +85,7 @@ def update_from_completed_candle(*, direction: str, fill: Decimal,
         raw = extreme * (Decimal(1) - distance / 100 if direction == "LONG" else
                          Decimal(1) + distance / 100)
         candidate = raw
-    if settings.break_even_enabled and favorable_pct >= settings.break_even_percent:
+    if settings.break_even_enabled and improved and favorable_pct >= settings.break_even_percent:
         breakeven = fill
         candidate = breakeven if candidate is None else (
             max(candidate, breakeven) if direction == "LONG" else min(candidate, breakeven))
