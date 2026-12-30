@@ -45,7 +45,9 @@ def _number(value: Any, digits: int = 2) -> float | None:
     parsed = _decimal_or_none(value)
     if parsed is None:
         return None
-    return float(round(parsed, digits))
+    # Four-digit callers carry prices, not monetary P&L. Preserve their
+    # precision; only currency totals retain two-decimal display formatting.
+    return float(parsed) if digits == 4 else float(round(parsed, digits))
 
 
 def realized_pnl_for_exit(*, direction: str, average_fill: Any,

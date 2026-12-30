@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal
 
 from dhan_desk_v2.domain import stop_price
 
@@ -31,11 +31,8 @@ def initial_protective_stop(*, direction: str, fill: Decimal, opening_high: Deci
         candidates.append(stop_price(direction=direction, fill=fill, mode="ORB_HIGH_LOW",
             percent=settings.stop_percent, orb_high=opening_high, orb_low=opening_low,
             tick_size=tick_size))
-    if settings.trailing_stop_enabled and settings.trail_activation_percent == 0:
-        distance = (settings.long_trail_percent if direction == "LONG"
-                    else settings.short_trail_percent)
-        candidates.append(stop_price(direction=direction, fill=fill, mode="PERCENT",
-            percent=distance, orb_high=opening_high, orb_low=opening_low, tick_size=tick_size))
+    # Trailing is activated only by a completed candle, never by a fill.
+    # Until then protection is provided by the explicitly enabled fixed/ORB SL.
     if not candidates:
         return None
     return max(candidates) if direction == "LONG" else min(candidates)
@@ -47,8 +44,7 @@ def percentage_target(*, direction: str, fill: Decimal, percent: Decimal,
         raise ValueError("invalid percentage target")
     raw = fill * (Decimal(1) + percent / 100 if direction == "LONG" else
                   Decimal(1) - percent / 100)
-    rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
-    return (raw / tick_size).to_integral_value(rounding=rounding) * tick_size
+    return raw
 
 
 def update_from_completed_candle(*, direction: str, fill: Decimal,
@@ -80,11 +76,9 @@ def update_from_completed_candle(*, direction: str, fill: Decimal,
             distance = settings.long_trail_percent if direction == "LONG" else settings.short_trail_percent
         raw = extreme * (Decimal(1) - distance / 100 if direction == "LONG" else
                          Decimal(1) + distance / 100)
-        rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
-        candidate = (raw / tick_size).to_integral_value(rounding=rounding) * tick_size
+        candidate = raw
     if settings.break_even_enabled and favorable_pct >= settings.break_even_percent:
-        rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
-        breakeven = (fill / tick_size).to_integral_value(rounding=rounding) * tick_size
+        breakeven = fill
         candidate = breakeven if candidate is None else (
             max(candidate, breakeven) if direction == "LONG" else min(candidate, breakeven))
     candidates = [value for value in (current_stop, candidate) if value is not None]

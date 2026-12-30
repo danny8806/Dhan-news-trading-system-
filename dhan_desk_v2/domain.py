@@ -8,7 +8,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation
 
 SYMBOL = re.compile(r"[A-Z0-9&_-]{1,30}\Z")
 EOD_TIME_PATTERN = r"(?:09:(?:1[7-9]|[2-5][0-9])|1[0-4]:[0-5][0-9]|15:[0-2][0-9]|15:30)"
@@ -185,13 +185,14 @@ def stop_price(*, direction: str, fill: Decimal, mode: str, percent: Decimal,
         raise ValueError("unsupported stop mode")
     if not tick_size.is_finite() or tick_size <= 0:
         raise ValueError("tick_size must be positive")
-    rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
-    return (value / tick_size).to_integral_value(rounding=rounding) * tick_size
+    # These are local synthetic triggers, not broker stop/limit orders.
+    # Preserve the actual ORB boundary or exact percentage calculation.
+    return value
 
 
 def protective_price(*, direction: str, fill: Decimal, percent: Decimal,
                      tick_size: Decimal) -> Decimal:
-    """Build a fixed stop, rounded toward the market so risk is not widened."""
+    """Build an exact local percentage stop without tick-size rounding."""
     if direction not in {"LONG", "SHORT"} or not fill.is_finite() or fill <= 0:
         raise ValueError("valid filled position required")
     if not percent.is_finite() or not Decimal("0.1") <= percent <= Decimal("20"):
@@ -200,8 +201,7 @@ def protective_price(*, direction: str, fill: Decimal, percent: Decimal,
         raise ValueError("tick_size must be positive")
     ratio = percent / Decimal(100)
     raw = fill * (Decimal(1) - ratio if direction == "LONG" else Decimal(1) + ratio)
-    rounding = ROUND_CEILING if direction == "LONG" else ROUND_FLOOR
-    return (raw / tick_size).to_integral_value(rounding=rounding) * tick_size
+    return raw
 
 
 def quantity_for(price: Decimal, settings: DeskSettings) -> int:

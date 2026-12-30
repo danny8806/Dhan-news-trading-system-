@@ -132,7 +132,7 @@ def test_breakeven_and_staged_trailing_use_close_not_intrabar_extreme():
     # finishes below the +1% threshold.
     assert state.trail_stage == 1
     assert state.favorable_extreme == Decimal("100.80")
-    assert state.stop_price == Decimal("99.80")
+    assert state.stop_price == Decimal("99.7920")  # 100.80 * 0.99, unrounded.
     # A subsequent adverse completed candle cannot move the stop backward.
     later = update_from_completed_candle(direction="LONG", fill=Decimal("100"),
         current_stop=state.stop_price, favorable_extreme=state.favorable_extreme,
@@ -148,8 +148,8 @@ def test_short_trail_uses_short_values_and_tightens_monotonically():
         current_stop=None, favorable_extreme=None, trail_stage=0,
         high=Decimal("100.2"), low=Decimal("99"), close=Decimal("99.4"),
         settings=config, tick_size=Decimal("0.05"))
-    assert state.stop_price == Decimal("99.85")
-    assert exit_reason(direction="SHORT", price=Decimal("99.86"), stop=state.stop_price,
+    assert state.stop_price == Decimal("99.8970")  # 99.4 * 1.005, unrounded.
+    assert exit_reason(direction="SHORT", price=Decimal("99.90"), stop=state.stop_price,
                        target=None) == "STOP_LOSS"
 
 
@@ -206,7 +206,8 @@ def test_live_runtime_uses_dhan_closed_bars_once_and_persists_cursor():
     position = runtime.confirm_fill(intent_id="entry", position_id="p1", session_date=DAY,
         symbol="ABC", security_id="101", direction="LONG", quantity=1,
         average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
-    assert position.stop_price == Decimal("99")
+    assert position.stop_price is None  # Trailing alone starts after a completed bar.
+    assert position.trail_stage == 0
     # confirm_fill occurs at 09:20. At 09:22:03 the final complete 1m candle
     # may be consumed; its close, not its high, drives the state.
     clock[0] = datetime(2026, 12, 18, 9, 22, 3, tzinfo=IST)
@@ -456,13 +457,13 @@ def test_settings_execution_matrix(minutes, side, size_mode, trigger, mode):
             result = runtime.on_timer()
             reason = "EOD"
         elif mode == "TARGET":
-            price = Decimal("104.85" if long else "95.30")
+            price = Decimal("104.80625" if long else "95.30625")
             assert position.stop_price is None and position.target_price == price
             result, reason = tick(price), "TARGET"
         else:
-            prices = {"FIXED": ("101.25","98.95"), "OPPOSITE": ("98","102"),
-                      "TRAIL": ("103.70","96.40"), "STAGED": ("104.50","95.70"),
-                      "BREAKEVEN": ("102.50","97.50"), "COMBINED": ("104.50","95.70")}
+            prices = {"FIXED": ("101.21875","98.9625"), "OPPOSITE": ("98","102"),
+                      "TRAIL": ("103.6875","96.425"), "STAGED": ("104.475","95.7125"),
+                      "BREAKEVEN": ("102.50","97.50"), "COMBINED": ("104.475","95.7125")}
             price = Decimal(prices[mode][not long])
             assert position.stop_price == price
             assert len(broker.calls) == 1

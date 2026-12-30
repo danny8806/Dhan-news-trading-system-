@@ -23,9 +23,14 @@ class Instrument:
 
 
 def _tick_size(row: dict) -> Decimal:
-    raw = str(row.get("SEM_TICK_SIZE") or "0.05").strip()
+    raw = str(row.get("SEM_TICK_SIZE") or "").strip()
+    if not raw:
+        return Decimal("0.05")
     try:
-        value = Decimal(raw)
+        # The compact Dhan master stores SEM_TICK_SIZE in paise, whereas
+        # prices/order-update tickSize use rupees. Metadata only: synthetic
+        # triggers retain exact prices and do not round to this increment.
+        value = Decimal(raw) / Decimal(100)
     except (InvalidOperation, TypeError, ValueError):
         return Decimal("0.05")
     return value if value.is_finite() and value > 0 else Decimal("0.05")

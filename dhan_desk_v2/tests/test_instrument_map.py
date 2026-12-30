@@ -32,8 +32,8 @@ def test_partial_mapping_keeps_valid_symbols_when_one_symbol_fails():
 
 def test_mapping_uses_master_tick_size_and_safe_default():
     data = ("SEM_EXM_EXCH_ID,SEM_SEGMENT,SEM_INSTRUMENT_NAME,SEM_SMST_SECURITY_ID,"
-            "SEM_TRADING_SYMBOL,SEM_TICK_SIZE\nNSE,E,EQUITY,1,ABC,0.01\n"
+            "SEM_TRADING_SYMBOL,SEM_TICK_SIZE\nNSE,E,EQUITY,1,ABC,1.0000\n"
             "NSE,E,EQUITY,2,XYZ,not-a-number\n")
     result = parse_master(data, {"ABC", "XYZ"}, {"ABC", "XYZ"})
-    assert str(result["ABC"].tick_size) == "0.01"
+    assert str(result["ABC"].tick_size) == "0.0100"
     assert str(result["XYZ"].tick_size) == "0.05"

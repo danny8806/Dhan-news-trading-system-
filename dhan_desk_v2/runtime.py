@@ -980,7 +980,7 @@ class DhanExecutionRuntime:
         entry_index = max(0, int((now.hour * 60 + now.minute - 9 * 60 - 15)))
         position=Position(position_id,session_date,symbol,security_id,direction,quantity,
             fill,high,low,stop,fill if settings.trailing_stop_enabled else None,
-            int(settings.trailing_stop_enabled and settings.trail_activation_percent == 0),
+            0,  # Trailing stage advances only after a completed candle.
             target,stop,snapshot,entry_index,
             now.isoformat(),None)
         if previous is not None:

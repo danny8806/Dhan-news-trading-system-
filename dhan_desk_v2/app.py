@@ -631,14 +631,14 @@ def _book_exit_price(intent: dict, order: dict | None, trades: list[dict]) -> De
             weighted_quantity += quantity
             weighted_value += price * quantity
     if weighted_quantity > 0:
-        return (weighted_value / weighted_quantity).quantize(Decimal("0.0001"))
+        return weighted_value / weighted_quantity
     if last_price is not None:
-        return last_price.quantize(Decimal("0.0001"))
+        return last_price
     for key in ("averagePrice", "AveragePrice", "avgPrice", "AvgPrice",
                 "tradedPrice", "TradedPrice", "fillPrice", "FillPrice"):
         price = _positive_book_decimal(_book_value(order or {}, key, default=None))
         if price is not None:
-            return price.quantize(Decimal("0.0001"))
+            return price
     return None
 
 
