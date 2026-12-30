@@ -324,8 +324,21 @@ def auto_login_worker() -> None:
     login_failures = 0
     while not stop_auth.is_set():
         delay = max(0.0, next_run - time.monotonic())
-        if stop_auth.wait(delay):
+        # A read can invalidate the token between scheduled daily logins.
+        # Poll state, not the broker: healthy sessions retain their schedule,
+        # and a failed login still observes the existing 35s/300s backoff.
+        if stop_auth.wait(min(delay, 1.0)):
             return
+        if time.monotonic() < next_run:
+            rejected_session = (login_failures == 0 and not needs_components
+                                and dhan is not None
+                                and getattr(dhan, "authenticated", True) is False)
+            if not rejected_session:
+                continue
+            log_event(logger, logging.WARNING, "dhan.auth", stage="session_invalidated",
+                      error="SESSION_UNAVAILABLE", retry_count=0,
+                      final_outcome="LOGIN_RESCHEDULED")
+            next_run = time.monotonic()
         if dhan is None:
             try:
                 dhan = DhanApi.from_environment()
