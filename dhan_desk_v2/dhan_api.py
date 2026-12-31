@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from requests.adapters import HTTPAdapter
+from .session_cache import restore_validated_session,save_validated_session
 
 AUTH_URL = "https://auth.dhan.co/app/generateAccessToken"
 API_URL = "https://api.dhan.co/v2"
@@ -113,6 +114,10 @@ class DhanApi:
             return self._created_at
 
     def login(self) -> dict[str, Any]:
+        if not self.authenticated:
+            restored=restore_validated_session(self)
+            if restored is not None:
+                return restored
         try:
             response = self._session.post(AUTH_URL,
                 params={"dhanClientId": self.client_id, "pin": self._pin,
@@ -150,6 +155,7 @@ class DhanApi:
             self._token = candidate
             self._expires_at = expiry
             self._created_at = datetime.now(IST)
+        save_validated_session(self)
         return profile
 
     def _request(self, method: str, path: str, *, payload: dict | None = None,

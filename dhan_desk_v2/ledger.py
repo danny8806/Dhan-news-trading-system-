@@ -41,13 +41,18 @@ def _iso(value: Any) -> str | None:
     return str(value)
 
 
-def _number(value: Any, digits: int = 2) -> float | None:
+def _number(value: Any, digits: int | None = 2) -> float | None:
     parsed = _decimal_or_none(value)
     if parsed is None:
         return None
-    # Four-digit callers carry prices, not monetary P&L. Preserve their
-    # precision; only currency totals retain two-decimal display formatting.
-    return float(parsed) if digits == 4 else float(round(parsed, digits))
+    # Legacy price callers pass4; retain their full numeric precision as well.
+    return float(parsed) if digits in (None, 4) else float(round(parsed, digits))
+
+
+def _price_str(value: Any) -> str | None:
+    """Exact price for API/display; never quantize a local trigger level."""
+    parsed = _decimal_or_none(value)
+    return format(parsed, "f") if parsed is not None else None
 
 
 def realized_pnl_for_exit(*, direction: str, average_fill: Any,
@@ -914,17 +919,20 @@ class PostgresLedger:
                 "direction": payload.get("direction"),
                 "quantity": int(payload.get("quantity") or 0),
                 "entry_quantity": int(payload.get("entry_quantity") or payload.get("quantity") or 0),
-                "average_fill": _number(payload.get("average_fill"), 4),
-                "opening_high": _number(payload.get("opening_high"), 4),
-                "opening_low": _number(payload.get("opening_low"), 4),
-                "stop_price": (_number(payload.get("stop_price"), 4)
+                "average_fill": _number(payload.get("average_fill"), None),
+                **{key + "_exact": _price_str(payload.get(key)) for key in (
+                    "average_fill", "opening_high", "opening_low", "stop_price",
+                    "initial_stop_price", "favorable_extreme", "target_price")},
+                "opening_high": _number(payload.get("opening_high"), None),
+                "opening_low": _number(payload.get("opening_low"), None),
+                "stop_price": (_number(payload.get("stop_price"), None)
                                if payload.get("stop_price") is not None else None),
-                "initial_stop_price": (_number(payload.get("initial_stop_price"), 4)
+                "initial_stop_price": (_number(payload.get("initial_stop_price"), None)
                                        if payload.get("initial_stop_price") is not None else None),
-                "favorable_extreme": (_number(payload.get("favorable_extreme"), 4)
+                "favorable_extreme": (_number(payload.get("favorable_extreme"), None)
                                       if payload.get("favorable_extreme") is not None else None),
                 "trail_stage": int(payload.get("trail_stage") or 0),
-                "target_price": (_number(payload.get("target_price"), 4)
+                "target_price": (_number(payload.get("target_price"), None)
                                  if payload.get("target_price") is not None else None),
                 "risk_settings": dict(payload.get("risk_settings") or {}),
                 "intent_id": payload.get("intent_id"),
@@ -1062,12 +1070,17 @@ class PostgresLedger:
                 "symbol": row["symbol"],
                 "direction": row["direction"],
                 "quantity": int(row["quantity"] or 0),
-                "entry_price": _number(entry.get("average_fill"), 4),
-                "opening_high": _number(entry.get("opening_high"), 4),
-                "opening_low": _number(entry.get("opening_low"), 4),
-                "stop_price": (_number(entry.get("stop_price"), 4)
+                "entry_price": _number(entry.get("average_fill"), None),
+                "entry_price_exact": _price_str(entry.get("average_fill")),
+                "exit_price_exact": _price_str(row["exit_price"]),
+                "stop_price_exact": _price_str(entry.get("stop_price")),
+                "opening_high_exact": _price_str(entry.get("opening_high")),
+                "opening_low_exact": _price_str(entry.get("opening_low")),
+                "opening_high": _number(entry.get("opening_high"), None),
+                "opening_low": _number(entry.get("opening_low"), None),
+                "stop_price": (_number(entry.get("stop_price"), None)
                                if entry.get("stop_price") is not None else None),
-                "exit_price": _number(row["exit_price"], 4),
+                "exit_price": _number(row["exit_price"], None),
                 "exit_reason": row["exit_reason"],
                 "exit_intent_id": row["exit_intent_id"],
                 "realized_pnl": _number(row["realized_pnl"], 2),
@@ -1098,7 +1111,8 @@ class PostgresLedger:
                 "position_id": row["position_id"],
                 "side": row["side"],
                 "quantity": int(row["quantity"]) if row["quantity"] is not None else None,
-                "price": _number(row["price"], 4),
+                "price": _number(row["price"], None),
+                "price_exact": _price_str(row["price"]),
                 "realized_pnl": _number(row["realized_pnl"], 2),
                 "detail": dict(row["payload"] or {}),
                 "created_at": _iso(row["created_at"])})
@@ -1112,7 +1126,8 @@ class PostgresLedger:
                 {"day": day}).mappings().all()
         return {row["symbol"]: {
             "security_id": row["security_id"],
-            "price": _number(row["price"], 4),
+            "price": _number(row["price"], None),
+            "price_exact": _price_str(row["price"]),
             "exchange_at": _iso(row["exchange_at"]),
             "received_at": _iso(row["received_at"]),
             "feed_generation": row["feed_generation"]} for row in rows}

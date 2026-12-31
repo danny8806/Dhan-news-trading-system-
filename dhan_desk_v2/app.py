@@ -1174,6 +1174,7 @@ def _ticks_payload(db, day: date, now: datetime) -> dict[str, dict]:
             price = _safe_float(row.get("price"))
             normalized[str(symbol)] = {
                 "price": price,
+                "price_exact": row.get("price_exact") or (str(row["price"]) if row.get("price") is not None else None),
                 "security_id": row.get("security_id"),
                 "exchange_at": row.get("exchange_at"),
                 "received_at": row.get("received_at"),
@@ -1203,6 +1204,7 @@ def _ticks_payload(db, day: date, now: datetime) -> dict[str, dict]:
             normalized[str(symbol)] = {
                 **existing,
                 "price": price,
+                "price_exact": row.get("price_exact") or str(row["price"]),
                 "received_at": received_at,
                 "age_seconds": _age_seconds(received_at, now),
                 "generation": (row.get("generation") if row.get("generation") is not None
@@ -1257,6 +1259,7 @@ def _positions_payload(db, day: date, ticks: dict[str, dict], now: datetime) -> 
         stop_mode = " + ".join(modes) if modes else "OFF"
         item.update({
             "mark_price": mark,
+            "mark_price_exact": tick.get("price_exact"),
             "unrealized_pnl": pnl,
             "unrealized_pnl_percent": pnl_percent,
             "tick_received_at": tick.get("received_at"),
@@ -1408,6 +1411,8 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
             "exchange_segment": map_row.get("exchange_segment"),
             "instrument": map_row.get("instrument"),
             "opening_high": high, "opening_low": low,
+            "opening_high_exact": str(range_row["high"]) if range_row and range_row.get("high") is not None else None,
+            "opening_low_exact": str(range_row["low"]) if range_row and range_row.get("low") is not None else None,
             "orb_minutes": orb_minutes if range_valid else None,
             "opening_candle_ready": range_valid,
             "opening_candle_state": candle_state,
@@ -1430,9 +1435,12 @@ def _monitor_payloads(current: dict, readiness: dict, ticks: dict[str, dict],
             "symbol": symbol, "direction": direction,
             "security_id": security_id or None,
             "opening_high": high, "opening_low": low,
+            "opening_high_exact": str(range_row["high"]) if range_row and range_row.get("high") is not None else None,
+            "opening_low_exact": str(range_row["low"]) if range_row and range_row.get("low") is not None else None,
             "orb_minutes": orb_minutes if range_valid else None,
             "opening_candle_ready": range_valid,
             "last_price": last_price, "tick_age_seconds": tick_age,
+            "last_price_exact": tick.get("price_exact"),
             "position_id": open_position.get("position_id") if open_position else None,
             "state": orb_state,
         })

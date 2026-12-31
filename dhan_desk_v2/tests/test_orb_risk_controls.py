@@ -300,7 +300,7 @@ def test_two_minute_orb_ignores_cached_one_minute_range():
 
 
 @pytest.mark.parametrize("trailing_interval", [0, 1, 2, 3, 5])
-def test_independent_intervals_do_not_use_entry_partial_candle(trailing_interval):
+def test_independent_intervals_use_entry_bucket_only_after_its_completed_close(trailing_interval):
     config = DeskSettings(orb_minutes=2, trailing_candle_minutes=trailing_interval,
                           trailing_stop_enabled=True)
     interval = trailing_interval or 2
@@ -316,9 +316,9 @@ def test_independent_intervals_do_not_use_entry_partial_candle(trailing_interval
     runtime.confirm_fill(intent_id="entry", position_id="pos", session_date=DAY,
         symbol="ABC", security_id="101", direction="LONG", quantity=1,
         average_fill=Decimal("100"), opening_high=Decimal("101"), opening_low=Decimal("99"))
-    first_start = opened + timedelta(minutes=((2 // interval) + 1) * interval)
+    first_start = opened + timedelta(minutes=(2 // interval) * interval)
     first_end = first_start + timedelta(minutes=interval)
-    clock[0] = first_end + timedelta(seconds=2)
+    clock[0] = first_end
     assert runtime.on_timer() == [] and request == []
     clock[0] += timedelta(seconds=1)
     result = runtime.on_timer()
@@ -621,7 +621,7 @@ def test_every_minute_trailing_shares_five_request_budget_with_opening_and_ltp(c
         api.opening_candle("999",DAY.isoformat())
         api.ltp(["999"])
         for minute in (21,22):
-            now[0] = now[0].replace(minute=minute, second=2)
+            now[0] = now[0].replace(minute=minute, second=0)
             assert runtime.on_timer() == []
             now[0] += timedelta(seconds=1)
             for _ in range((count+4)//5):

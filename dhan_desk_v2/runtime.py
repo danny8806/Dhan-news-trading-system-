@@ -25,6 +25,7 @@ IST=ZoneInfo("Asia/Kolkata")
 logger=logging.getLogger(__name__)
 ENTRY_WINDOW_START=time(9,16)
 ENTRY_WINDOW_END=time(9,30)
+CANDLE_CLOSE_FETCH_DELAY_SECONDS=1
 # These are deliberately limited to gates this service can verify locally.
 # Network/IP allow-list and research/account-book freshness checks were never
 # implemented by the application and therefore must not be advertised as gates.
@@ -614,10 +615,13 @@ class DhanExecutionRuntime:
                 entry = self._parse_candle_stamp(position.entry_at)
                 if entry is None:
                     continue
-                first_start = opening + max(0, -((opening - entry) // step)) * step
+                # Include the bucket containing a real partial-minute fill.
+                # Its completed close is known after entry; rounding up skips
+                # that first close and loses the correct favourable reference.
+                first_start = opening + max(0, (entry - opening) // step) * step
                 last = self._parse_candle_stamp(position.last_processed_candle)
                 expected = last + step if last else first_start
-                if now < expected + step + timedelta(seconds=3):
+                if now < expected + step + timedelta(seconds=CANDLE_CLOSE_FETCH_DELAY_SECONDS):
                     continue
                 retry_at, failures = self._candle_retry.get(position.position_id, (0, 0))
                 if monotonic() < retry_at:
@@ -640,10 +644,10 @@ class DhanExecutionRuntime:
                 if self._closed.is_set():
                     break
                 candles = extract_closed_candles(payload, position.session_date,
-                    now, interval, grace_seconds=3)
+                    now, interval, grace_seconds=CANDLE_CLOSE_FETCH_DELAY_SECONDS)
                 step = timedelta(minutes=interval)
                 by_start = {self._parse_candle_stamp(bar["start"]): bar for bar in candles}
-                while expected + step + timedelta(seconds=3) <= now:
+                while expected + step + timedelta(seconds=CANDLE_CLOSE_FETCH_DELAY_SECONDS) <= now:
                     candle = by_start.get(expected)
                     if candle is None:
                         raise ValueError("Expected completed candle is missing or stale")

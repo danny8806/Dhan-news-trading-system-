@@ -18,6 +18,10 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    environment:
+      DHAN_SESSION_CACHE_PATH: /run/dhan-session/access_token.json
+    volumes:
+      - ./.private-session:/run/dhan-session
     depends_on:
       db:
         condition: service_healthy

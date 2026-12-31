@@ -10,3 +10,4 @@ __pycache__/
 *.db
 logs/
 rollback_*/
+.private-session/

@@ -109,7 +109,32 @@ function formatNumber(value, digits = 2) {
 }
 
 function formatPrice(value) {
-  return formatNumber(value, 2);
+  if (value === null || value === undefined || typeof value === "boolean") return "—";
+  // Price strings come from exact Decimal API fields. Never use Number or
+  // fixed precision here: a sub-paise local stop must stay visible unchanged.
+  const match = String(value).trim().match(/^([+-]?)(\d+)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/);
+  if (!match) return "—";
+  const exponent = Number(match[4] || 0);
+  if (!Number.isInteger(exponent) || Math.abs(exponent) > 1000) return "—";
+  const digits = match[2] + (match[3] || "");
+  const point = match[2].length + exponent;
+  let whole, fraction;
+  if (point <= 0) {
+    whole = "0";
+    fraction = "0".repeat(-point) + digits;
+  } else if (point >= digits.length) {
+    whole = digits + "0".repeat(point - digits.length);
+    fraction = "";
+  } else {
+    whole = digits.slice(0, point);
+    fraction = digits.slice(point);
+  }
+  whole = whole.replace(/^0+(?=\d)/, "");
+  if (whole.length > 3) {
+    const leading = whole.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ",");
+    whole = leading + "," + whole.slice(-3);
+  }
+  return match[1] + whole + "." + fraction.padEnd(2, "0");
 }
 
 function formatPercent(value) {
@@ -1000,7 +1025,7 @@ function renderPositions() {
     const markAge = numeric(position.tick_age_seconds);
     const markTitle = markAge !== null ? `Tick age ${markAge.toFixed(1)}s` : "No accepted tick";
     const stopText = position.stop_price === null || position.stop_price === undefined
-      ? "OFF" : formatPrice(position.stop_price);
+      ? "OFF" : formatPrice(position.stop_price_exact ?? position.stop_price);
     const stopMeta = `${humanize(position.active_stop_mode || "OFF")}`
       + (position.trail_stage ? ` · trail ${position.trail_stage}` : "");
     const candleMeta = position.last_processed_candle
@@ -1014,8 +1039,8 @@ function renderPositions() {
       + `<td data-label="Symbol"><span class="symbol-name">${escapeHtml(position.symbol)}</span></td>`
       + `<td data-label="Side"><span class="side-tag side-${sideClass}">${escapeHtml(side || "—")}</span></td>`
       + `<td class="num" data-label="Qty">${escapeHtml(position.quantity ?? "—")}</td>`
-      + `<td class="num" data-label="Avg fill">${escapeHtml(formatPrice(position.average_fill))}</td>`
-      + `<td class="num" data-label="Mark" title="${escapeHtml(markTitle)}"><span class="mono">${escapeHtml(formatPrice(mark))}</span>`
+      + `<td class="num" data-label="Avg fill">${escapeHtml(formatPrice(position.average_fill_exact ?? position.average_fill))}</td>`
+      + `<td class="num" data-label="Mark" title="${escapeHtml(markTitle)}"><span class="mono">${escapeHtml(formatPrice(position.mark_price_exact ?? mark))}</span>`
         + (position.mark_stale ? ' <span class="stale-flag">stale</span>' : "") + `</td>`
       + `<td class="num" data-label="P&amp;L">${pnlHtml}</td>`
       + `<td class="num" data-label="Stop"><span>${escapeHtml(stopText)}</span>`
@@ -1125,7 +1150,7 @@ function renderBlotter() {
         + `<td data-label="Type"><span class="type-tag">${escapeHtml(String(fill.intent_type || "").toUpperCase())}</span></td>`
         + `<td data-label="Side"><span class="side-tag side-${sideClass}">${escapeHtml(side || "—")}</span></td>`
         + `<td class="num" data-label="Qty">${escapeHtml(fill.quantity ?? "—")}</td>`
-        + `<td class="num" data-label="Price">${escapeHtml(formatPrice(fill.price))}</td>`
+        + `<td class="num" data-label="Price">${escapeHtml(formatPrice(fill.price_exact ?? fill.price))}</td>`
         + `<td class="num" data-label="Realized P&amp;L">${pnl === null ? "—" : `<span class="pnl-value ${pnlClass(pnl)}">${escapeHtml(formatMoney(pnl))}</span>`}</td>`
         + `<td data-label="Reason">${escapeHtml(detail.reason || "—")}</td>`
         + `</tr>`;
@@ -1142,8 +1167,8 @@ function renderBlotter() {
       + `<td data-label="Symbol"><span class="symbol-name">${escapeHtml(trade.symbol)}</span></td>`
       + `<td data-label="Side"><span class="side-tag side-${sideClass}">${escapeHtml(side || "—")}</span></td>`
       + `<td class="num" data-label="Qty">${escapeHtml(trade.quantity ?? "—")}</td>`
-      + `<td class="num" data-label="Entry">${escapeHtml(formatPrice(trade.entry_price))}</td>`
-      + `<td class="num" data-label="Exit">${escapeHtml(formatPrice(trade.exit_price))}</td>`
+      + `<td class="num" data-label="Entry">${escapeHtml(formatPrice(trade.entry_price_exact ?? trade.entry_price))}</td>`
+      + `<td class="num" data-label="Exit">${escapeHtml(formatPrice(trade.exit_price_exact ?? trade.exit_price))}</td>`
       + `<td class="num cell-wide" data-label="Realized P&amp;L">${pnl === null ? "—" : `<span class="pnl-value ${pnlClass(pnl)}">${escapeHtml(formatMoney(pnl))}</span>`}</td>`
       + `<td class="cell-wide" data-label="Reason">${escapeHtml(trade.exit_reason || "—")}</td>`
       + `</tr>`;
@@ -1452,9 +1477,9 @@ function renderOrbMonitor() {
     return `<tr>`
       + `<td data-label="Symbol"><span class="symbol-name">${escapeHtml(row.symbol)}</span></td>`
       + `<td data-label="Side"><span class="side-tag side-${sideClass}">${escapeHtml(side || "—")}</span></td>`
-      + `<td class="num" data-label="ORB high">${escapeHtml(formatPrice(row.opening_high))}</td>`
-      + `<td class="num" data-label="ORB low">${escapeHtml(formatPrice(row.opening_low))}</td>`
-      + `<td class="num" data-label="Last">${escapeHtml(formatPrice(row.last_price))}</td>`
+      + `<td class="num" data-label="ORB high">${escapeHtml(formatPrice(row.opening_high_exact ?? row.opening_high))}</td>`
+      + `<td class="num" data-label="ORB low">${escapeHtml(formatPrice(row.opening_low_exact ?? row.opening_low))}</td>`
+      + `<td class="num" data-label="Last">${escapeHtml(formatPrice(row.last_price_exact ?? row.last_price))}</td>`
       + `<td class="num" data-label="Tick age">${age === null ? "—" : `${age.toFixed(1)}s`}</td>`
       + `<td class="cell-wide" data-label="State"><span class="badge ${stateClass}">${escapeHtml(humanize(stateName))}</span></td>`
       + `</tr>`;
@@ -1834,8 +1859,8 @@ function openCloseDialog(position) {
     ticketCell("Symbol", position.symbol)
     + ticketCell("Side", position.direction || "—")
     + ticketCell("Quantity", position.quantity ?? "—")
-    + ticketCell("Avg fill", formatPrice(position.average_fill), true)
-    + ticketCell("Mark", formatPrice(position.mark_price), true)
+    + ticketCell("Avg fill", formatPrice(position.average_fill_exact ?? position.average_fill), true)
+    + ticketCell("Mark", formatPrice(position.mark_price_exact ?? position.mark_price), true)
     + ticketCell("Unrealized P&L", pnlValue, true);
   const errorBox = $("closeDialogError");
   errorBox.textContent = "";
